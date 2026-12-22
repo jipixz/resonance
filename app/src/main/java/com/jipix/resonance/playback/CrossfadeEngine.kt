@@ -9,6 +9,7 @@ import androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import android.content.Context
+import android.util.Log
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -248,6 +249,9 @@ class CrossfadeEngine(
         player.prepare()
         player.playWhenReady = true
         syncedItem = current
+        // DIAG CrossfadeDiag — see crossfade(). Fires once per arming, not
+        // per poll, because of the syncedItem guard above.
+        Log.d("CrossfadeDiag", "tail armed at ${primary.currentPosition}ms")
     }
 
     private suspend fun crossfade() {
@@ -268,7 +272,8 @@ class CrossfadeEngine(
             // excluded STATE_IDLE, so a tail still BUFFERING counted as
             // "synced", skipped the wait below, and was handed a volume it
             // had no samples to apply it to.
-            if (syncedItem != outgoing || !secondary.isPlaying) {
+            val cold = syncedItem != outgoing || !secondary.isPlaying
+            if (cold) {
                 // Missed the sync window — a very short track, or crossfade
                 // only just switched on mid-song. Falls back to the cold-start
                 // path rather than skipping the fade outright; this is the
@@ -280,10 +285,24 @@ class CrossfadeEngine(
                 secondary.playWhenReady = true
             }
 
-            // Wait on *both* paths, not just the cold-start one. The whole
-            // measured 1 s hole was this wait being skipped and primary being
-            // muted against a tail that was not rendering yet.
-            if (!secondary.awaitReady()) {
+            // DIAG CrossfadeDiag: which path the fade took, and whether the
+            // tail ever came up. Recordings show the queue advancing at
+            // exactly remaining == fadeMs with no ramp at all, which is the
+            // signature of the awaitReady() below returning false — but
+            // whether the tail is slow, erroring or never armed is not
+            // something the audio can tell us. Remove once that is answered.
+            val waitStart = android.os.SystemClock.elapsedRealtime()
+            val ready = secondary.awaitReady()
+            Log.d(
+                "CrossfadeDiag",
+                "fade start: cold=$cold armed=${syncedItem != null} " +
+                    "tailState=${secondary.playbackState} ready=$ready " +
+                    "waited=${android.os.SystemClock.elapsedRealtime() - waitStart}ms " +
+                    "tailErr=${secondary.playerError?.errorCodeName} " +
+                    "outLevel=$outgoingLevel fadeMs=$fadeMs",
+            )
+
+            if (!ready) {
                 // The tail never came up. Advance normally rather than mute
                 // primary against silence: a plain track change is a far
                 // better failure than a gap.
@@ -392,6 +411,15 @@ class CrossfadeEngine(
                     .build()
             )
             .build()
+
+        // DIAG CrossfadeDiag — a tail that fails to open looks, from the
+        // audio alone, exactly like a tail that is merely slow. This is the
+        // only way to tell those apart. See crossfade().
+        player.addListener(object : Player.Listener {
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                Log.e("CrossfadeDiag", "tail error: ${error.errorCodeName}", error)
+            }
+        })
 
         tail = player
         return player
