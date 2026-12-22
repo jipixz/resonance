@@ -153,6 +153,10 @@ class CrossfadeEngine(
     }
 
     private fun onPrimaryPaused() {
+        // DIAG CrossfadeDiag — tells a pause that landed mid-fade (which
+        // should duck) apart from one that landed outside it (which should
+        // just stop an armed, silent tail).
+        Log.d("CrossfadeDiag", "primary paused: fading=$fading armed=${syncedItem != null}")
         if (fading) {
             // The ramp loop owns the tail right now; let it duck out rather
             // than cutting the stream from under it.
@@ -330,15 +334,34 @@ class CrossfadeEngine(
             primary.awaitReady()
 
             val steps = (fadeMs / STEP_MS).toInt().coerceAtLeast(1)
+            val rampStart = android.os.SystemClock.elapsedRealtime()
+            var done = 0
             for (step in 1..steps) {
                 if (pauseRequested) break
                 val progress = step.toFloat() / steps
                 primary.volume = gainCeiling() * progress
                 secondary.volume = outgoingLevel * (1f - progress)
+                done = step
                 delay(STEP_MS)
             }
 
-            if (pauseRequested) duckTailOut(secondary)
+            // DIAG CrossfadeDiag — the other half of the question the "fade
+            // start" line opens: a ramp that is entered is not a ramp that
+            // runs. Logs how far it actually got and how long that took, so
+            // a ramp cut short or running at the wrong rate is visible
+            // without another recording.
+            Log.d(
+                "CrossfadeDiag",
+                "ramp end: $done/$steps steps in " +
+                    "${android.os.SystemClock.elapsedRealtime() - rampStart}ms " +
+                    "paused=$pauseRequested primaryVol=${primary.volume} " +
+                    "tailVol=${secondary.volume}",
+            )
+
+            if (pauseRequested) {
+                duckTailOut(secondary)
+                Log.d("CrossfadeDiag", "tail ducked out for pause")
+            }
         } finally {
             primary.volume = gainCeiling()
             tail?.playWhenReady = false
