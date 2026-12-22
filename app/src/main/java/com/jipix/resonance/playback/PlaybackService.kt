@@ -65,7 +65,13 @@ class PlaybackService : MediaSessionService() {
             .setSkipSilenceEnabled(false)
             .build()
 
-        crossfade = CrossfadeEngine(this, player, scope, onAdvance = { crossfadeAdvancing = true })
+        crossfade = CrossfadeEngine(
+            this,
+            player,
+            scope,
+            onAdvance = { crossfadeAdvancing = true },
+            gainCeiling = { currentGain },
+        )
         crossfade.start()
 
         player.addListener(StatsListener())
@@ -319,6 +325,35 @@ class PlaybackService : MediaSessionService() {
 
     private var normalizeVolume: Boolean = false
     private var analyseOnPlay: Boolean = true
+
+    /**
+     * The level the current track is supposed to play at. Kept as a field
+     * rather than written straight to `player.volume`, because the crossfade
+     * engine owns that property while a fade is running.
+     *
+     * Not keeping them apart was a real bug, not a theoretical one: this
+     * service's own [StatsListener] fires on the `seekToNextMediaItem` the
+     * crossfade uses to advance the queue, so the gain write landed in the
+     * middle of the fade-in ramp and jumped the incoming track to full scale.
+     * Because the write is sometimes synchronous (normalisation off) and
+     * sometimes a coroutine resolving a database lookup (normalisation on),
+     * it landed at a different point in the ramp every time — which is why
+     * the same pair of tracks produced a different jump on each run.
+     */
+    private var currentGain: Float = 1f
+
+    /**
+     * Sets the level the current track should play at, deferring the actual
+     * write while the crossfade engine owns the volume. The engine reads
+     * [currentGain] on every ramp step, so a gain resolved mid-fade is picked
+     * up as part of the ramp instead of fighting it, and its `finally` leaves
+     * the player at this value.
+     */
+    private fun setGain(value: Float) {
+        currentGain = value
+        if (::crossfade.isInitialized && crossfade.isFading) return
+        player.volume = value
+    }
     /** Guards against queueing a second analysis for a track already in flight. */
     private val analysing = java.util.Collections.synchronizedSet(HashSet<Long>())
 
@@ -342,7 +377,7 @@ class PlaybackService : MediaSessionService() {
         // no reason for the two to interleave at all.
         val songId = player.currentMediaItem?.songId()
         if (!normalizeVolume || songId == null) {
-            player.volume = 1f
+            setGain(1f)
             return
         }
 
@@ -350,11 +385,11 @@ class PlaybackService : MediaSessionService() {
             val repo = (application as ResonanceApp).container.musicRepository
             val known = repo.loudnessOf(songId)
             if (known != null) {
-                player.volume = LoudnessAnalyzer.gainFor(known)
+                setGain(LoudnessAnalyzer.gainFor(known))
                 return@launch
             }
 
-            player.volume = 1f
+            setGain(1f)
             if (!analyseOnPlay) return@launch
             if (!analysing.add(songId)) return@launch
             try {
@@ -367,7 +402,7 @@ class PlaybackService : MediaSessionService() {
                     // Only if it is still the track playing: the analysis
                     // outlives short tracks and skips.
                     if (player.currentMediaItem?.songId() == songId) {
-                        player.volume = LoudnessAnalyzer.gainFor(measured)
+                        setGain(LoudnessAnalyzer.gainFor(measured))
                     }
                 }
             } finally {

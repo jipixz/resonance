@@ -38,11 +38,37 @@ import kotlinx.coroutines.withTimeoutOrNull
  * stream, not two — so [PlaybackService] drops back to CPU decoding whenever this
  * is enabled. That is the battery cost, and it is why the feature is opt-in.
  *
- * Deliberately does not try to keep the tail in sync with `primary`'s pause/resume
- * state: that was tried (twice), and both times produced an audible cut instead.
- * The trade this accepts: pausing exactly during a crossfade leaves the outgoing
- * track's tail playing for up to `fadeMs` after the UI shows paused. This is a
- * closed decision — do not reintroduce pause-mirroring here.
+ * ## Pause
+ *
+ * Two earlier attempts at mirroring `primary`'s pause state onto the tail were
+ * reverted because both produced an audible cut, and the decision was written
+ * down here as closed. It is reopened, because the reason it failed was *how*
+ * it paused, not that it paused: stopping a stream dead at mid-volume is a
+ * discontinuity, and a discontinuity is a click. Nothing about that argues for
+ * leaving the outgoing track audible for up to `fadeMs` after the user has
+ * pressed pause — which, at a 10 s crossfade, is a long time to keep hearing
+ * music you just silenced.
+ *
+ * So pause ducks instead of stopping: the tail ramps to zero over
+ * [PAUSE_FADE_MS] and only then stops. No discontinuity, so no click, and the
+ * music is gone in a fraction of a second rather than a fraction of a minute.
+ * The ramp is deliberately far shorter than any `fadeMs` the user can pick —
+ * pause has to feel immediate.
+ *
+ * ## Who owns `primary.volume`
+ *
+ * This engine does, for as long as [isFading] is true, and nothing else may
+ * write it in that window. Volume is also how [PlaybackService] applies
+ * loudness normalisation, and its listener fires on the very
+ * `seekToNextMediaItem` this class uses to advance the queue — so the gain
+ * write landed in the middle of the fade-in ramp and slammed the incoming
+ * track to full scale. Measured on four runs of the same pair of tracks, the
+ * resulting jump was +1.6, +4.0 and +5.7 dB: same input, different result,
+ * because the write landed at a different point in the ramp each time.
+ *
+ * The engine therefore ramps toward [gainCeiling] rather than toward 1.0, and
+ * the service holds its gain back until the fade is done. The outgoing track
+ * keeps whatever gain it was already playing at, captured when the fade starts.
  *
  * ## The transition glitch, and why this is a rewrite rather than another patch
  *
@@ -74,6 +100,11 @@ class CrossfadeEngine(
     /** Told right before the queue is advanced for a fade, so the session's
      * stats listener can tell that transition apart from a real user skip. */
     private val onAdvance: () -> Unit = {},
+    /** The level the *incoming* track should end up at — the loudness-
+     * normalisation gain [PlaybackService] would otherwise be writing itself.
+     * Read on every ramp step rather than once, so a gain that resolves from
+     * the database mid-fade is picked up smoothly instead of as a jump. */
+    private val gainCeiling: () -> Float = { 1f },
 ) {
 
     var enabled: Boolean = false
@@ -88,6 +119,18 @@ class CrossfadeEngine(
     private var watchJob: Job? = null
     private var tail: ExoPlayer? = null
     private var fading = false
+
+    /**
+     * True while this engine is driving `primary.volume`. [PlaybackService]
+     * checks it before writing a normalisation gain; see the class doc for
+     * what happened when nothing did.
+     */
+    val isFading: Boolean get() = fading
+
+    /** Set when `primary` is paused mid-fade. The ramp loop checks it every
+     * step and bails out into [duckTailOut]. */
+    private var pauseRequested = false
+
     /** The item [tail] is currently muted and playing in real-time sync with
      * `primary` for, so [crossfade] only has to raise its volume. Cleared
      * (and the tail paused) the moment `primary` moves on to something else
@@ -96,8 +139,47 @@ class CrossfadeEngine(
      * track nobody is fading into any more. */
     private var syncedItem: MediaItem? = null
 
+    /**
+     * Mirrors `primary`'s pause state onto the tail. Uses
+     * [Player.Listener.onPlayWhenReadyChanged] rather than `onIsPlayingChanged`
+     * on purpose: the latter also fires for buffering stalls and for transient
+     * focus loss, neither of which is the user asking for silence.
+     */
+    private val primaryListener = object : Player.Listener {
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (playWhenReady) onPrimaryResumed() else onPrimaryPaused()
+        }
+    }
+
+    private fun onPrimaryPaused() {
+        if (fading) {
+            // The ramp loop owns the tail right now; let it duck out rather
+            // than cutting the stream from under it.
+            pauseRequested = true
+            return
+        }
+        // Armed but silent — there is nothing to duck, and no reason to keep
+        // a second decoder running while the user is not listening.
+        if (syncedItem != null) tail?.playWhenReady = false
+    }
+
+    private fun onPrimaryResumed() {
+        pauseRequested = false
+        val player = tail ?: return
+        if (fading || syncedItem == null) return
+        // Only re-arm if the tail is still aimed at what primary is playing;
+        // otherwise the watch loop will clear it on its next pass.
+        if (syncedItem != primary.currentMediaItem) return
+        // Both players stopped together, so drift should be nil. The seek is
+        // cheap insurance against them having stopped a beat apart, and the
+        // tail is muted, so a re-buffer here costs nothing audible.
+        player.seekTo(primary.currentPosition)
+        player.playWhenReady = true
+    }
+
     fun start() {
         if (watchJob?.isActive == true) return
+        primary.addListener(primaryListener)
         watchJob = scope.launch {
             while (isActive) {
                 // The sync target went stale — primary moved on (a manual
@@ -138,11 +220,16 @@ class CrossfadeEngine(
     }
 
     fun stop() {
+        primary.removeListener(primaryListener)
         watchJob?.cancel()
         watchJob = null
         releaseTail()
-        primary.volume = 1f
         fading = false
+        pauseRequested = false
+        // Hand volume back at the level the current track is supposed to play
+        // at, not at full scale — otherwise switching crossfade off undoes
+        // loudness normalisation until the next track change.
+        primary.volume = gainCeiling()
     }
 
     /**
@@ -166,59 +253,105 @@ class CrossfadeEngine(
     private suspend fun crossfade() {
         val outgoing = primary.currentMediaItem ?: return
         fading = true
+        pauseRequested = false
+
+        // Whatever gain the outgoing track has been playing at. The tail has
+        // to take over at exactly this level or the handover is a step, and a
+        // step is the "subidón" this fix exists to remove.
+        val outgoingLevel = primary.volume
 
         try {
             val secondary = obtainTail()
-            if (syncedItem != outgoing || secondary.playbackState == Player.STATE_IDLE) {
+
+            // `isPlaying` is the real question — playWhenReady AND
+            // STATE_READY AND nothing suppressing it. The old guard only
+            // excluded STATE_IDLE, so a tail still BUFFERING counted as
+            // "synced", skipped the wait below, and was handed a volume it
+            // had no samples to apply it to.
+            if (syncedItem != outgoing || !secondary.isPlaying) {
                 // Missed the sync window — a very short track, or crossfade
-                // only just switched on mid-song. Falls back to the old
-                // cold-start path rather than skipping the fade outright;
-                // this is the rare case, not the one being optimised for.
+                // only just switched on mid-song. Falls back to the cold-start
+                // path rather than skipping the fade outright; this is the
+                // rare case, not the one being optimised for.
                 secondary.setMediaItem(outgoing)
                 secondary.seekTo(primary.currentPosition)
                 secondary.volume = 0f
                 secondary.prepare()
                 secondary.playWhenReady = true
-                secondary.awaitReady()
             }
 
-            // The common path: already playing in sync, so this is the only
-            // step that actually has to happen right now.
-            secondary.volume = 1f
+            // Wait on *both* paths, not just the cold-start one. The whole
+            // measured 1 s hole was this wait being skipped and primary being
+            // muted against a tail that was not rendering yet.
+            if (!secondary.awaitReady()) {
+                // The tail never came up. Advance normally rather than mute
+                // primary against silence: a plain track change is a far
+                // better failure than a gap.
+                onAdvance()
+                primary.seekToNextMediaItem()
+                return
+            }
+
+            // Only now, with the tail confirmed audible, is it safe to take
+            // primary's audio away. These two writes are adjacent on purpose:
+            // the overlap between them is the handover.
+            secondary.volume = outgoingLevel
+            primary.volume = 0f
 
             // The queue moves on immediately; only the audio lags behind. This
             // seek is a fade completing, not a skip, so the stats listener is
             // told before it fires — otherwise it reads as MEDIA_ITEM_TRANSITION_
             // REASON_SEEK and every crossfaded track gets counted as skipped.
-            primary.volume = 0f
             onAdvance()
             primary.seekToNextMediaItem()
 
-            // primary just handed the session to a media item it may not
-            // have buffered yet. Same reasoning as the tail: better to wait
-            // out a slow decoder swap than time the ramp against a guess.
+            // primary just handed the session to a media item it may not have
+            // buffered yet. This can take a moment, and that is fine now: the
+            // tail is still at full level underneath, so the wait is covered.
             primary.awaitReady()
 
             val steps = (fadeMs / STEP_MS).toInt().coerceAtLeast(1)
             for (step in 1..steps) {
+                if (pauseRequested) break
                 val progress = step.toFloat() / steps
-                primary.volume = progress
-                secondary.volume = 1f - progress
+                primary.volume = gainCeiling() * progress
+                secondary.volume = outgoingLevel * (1f - progress)
                 delay(STEP_MS)
             }
+
+            if (pauseRequested) duckTailOut(secondary)
         } finally {
-            primary.volume = 1f
+            primary.volume = gainCeiling()
             tail?.playWhenReady = false
+            tail?.volume = 0f
             syncedItem = null
             fading = false
+            pauseRequested = false
         }
     }
 
-    /** Suspends until this player reaches [Player.STATE_READY], or [timeoutMs]
-     * passes — whichever first, so a stuck player cannot hang the fade. */
-    private suspend fun ExoPlayer.awaitReady(timeoutMs: Long = 1_200L) {
-        if (playbackState == Player.STATE_READY) return
-        withTimeoutOrNull(timeoutMs) {
+    /**
+     * Takes the tail to silence fast enough that pause feels immediate, but
+     * as a ramp rather than a cut — see the class doc on why the two previous
+     * pause-mirroring attempts clicked.
+     */
+    private suspend fun duckTailOut(player: ExoPlayer) {
+        val from = player.volume
+        val steps = (PAUSE_FADE_MS / PAUSE_STEP_MS).toInt().coerceAtLeast(1)
+        for (step in 1..steps) {
+            player.volume = from * (1f - step.toFloat() / steps)
+            delay(PAUSE_STEP_MS)
+        }
+        player.volume = 0f
+        player.playWhenReady = false
+    }
+
+    /** Suspends until this player reaches [Player.STATE_READY], returning
+     * whether it got there before [timeoutMs] — so a stuck player cannot hang
+     * the fade, and the caller can tell that it was stuck. */
+    private suspend fun ExoPlayer.awaitReady(timeoutMs: Long = 1_200L): Boolean {
+        if (playbackState == Player.STATE_READY) return true
+        return withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { continuation ->
                 val listener = object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
@@ -231,7 +364,7 @@ class CrossfadeEngine(
                 addListener(listener)
                 continuation.invokeOnCancellation { removeListener(listener) }
             }
-        }
+        } != null
     }
 
     private fun obtainTail(): ExoPlayer {
@@ -272,9 +405,24 @@ class CrossfadeEngine(
 
     private companion object {
         const val IDLE_POLL_MS = 1_000L
-        /** How long before the fade the tail starts playing muted in sync. */
-        const val APPROACH_MS = 2_000L
+        /**
+         * How long before the fade the tail starts playing muted in sync.
+         *
+         * Has to stay comfortably larger than [IDLE_POLL_MS]: the window is
+         * entered on an idle poll, so in the worst case almost a full
+         * [IDLE_POLL_MS] of it is already gone before the tail is armed. At
+         * the old 2 s that left as little as ~1 s to open a file, buffer and
+         * start rendering, which is not always enough — and falling short
+         * meant falling into the cold-start path at the exact moment there
+         * was no time for it.
+         */
+        const val APPROACH_MS = 4_000L
         const val APPROACH_POLL_MS = 120L
         const val STEP_MS = 50L
+
+        /** Pause has to feel immediate, so this is short on purpose and is
+         * never scaled by `fadeMs` — a 10 s crossfade still pauses in 300 ms. */
+        const val PAUSE_FADE_MS = 300L
+        const val PAUSE_STEP_MS = 20L
     }
 }
