@@ -49,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -159,6 +160,16 @@ fun QueueSheet(
 
     var draggingIndex by remember { mutableStateOf<Int?>(null) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
+    /**
+     * When the last reorder ended, so a lift-off at the end of a drag cannot
+     * read as a tap on whatever row happens to be under the finger.
+     *
+     * Reordering moves rows out from under a stationary pointer, and the
+     * handle's gesture detector can be cancelled mid-drag when its row is
+     * re-slotted by the list. Either way the pointer is left over a
+     * `clickable` row it never pressed, and letting go started playing it.
+     */
+    var dragEndedAt by remember { mutableLongStateOf(0L) }
     var menuOpen by remember { mutableStateOf(false) }
     // Bumped by "go to current track"; the effect keys on it so the same request
     // can be made twice in a row.
@@ -419,10 +430,17 @@ fun QueueSheet(
                         isPlaying = isPlaying,
                         palette = palette,
                         dragging = dragging,
+                        reordering = draggingIndex != null,
                         dragOffset = if (dragging) dragOffset else 0f,
                         onClick = {
-                            suppressNextRecenter = true
-                            onPlayItem(position)
+                            // See [dragEndedAt]. A reorder must never be able
+                            // to start playback, during or just after.
+                            val settled = android.os.SystemClock.uptimeMillis() -
+                                dragEndedAt > CLICK_AFTER_DRAG_MS
+                            if (draggingIndex == null && settled) {
+                                suppressNextRecenter = true
+                                onPlayItem(position)
+                            }
                         },
                         onDragStart = {
                             draggingIndex = position
@@ -445,6 +463,7 @@ fun QueueSheet(
                         onDragEnd = {
                             draggingIndex = null
                             dragOffset = 0f
+                            dragEndedAt = android.os.SystemClock.uptimeMillis()
                         },
                         onRemove = {
                             items.removeAt(position)
@@ -482,6 +501,9 @@ private fun QueueRow(
     isPlaying: Boolean,
     palette: PlayerPalette,
     dragging: Boolean,
+    /** True while *any* row is being reordered, not just this one — the rows
+     * a drag passes over are the ones that were starting to play. */
+    reordering: Boolean,
     dragOffset: Float,
     onClick: () -> Unit,
     onDragStart: () -> Unit,
@@ -543,7 +565,7 @@ private fun QueueRow(
                 // background content is meant to fill during the swipe.
                 else if (palette.tinted) palette.mid else MaterialTheme.colorScheme.surface
             )
-            .clickable(onClick = onClick)
+            .clickable(enabled = !reordering, onClick = onClick)
             // Tighter to the edges than the library lists: this is a dense,
             // transient list, not a browsing surface.
             .padding(start = 12.dp, end = 4.dp),
@@ -767,6 +789,10 @@ private fun QueueTotals(
         )
     }
 }
+
+/** How long after a reorder a tap on a queue row is ignored. Long enough to
+ * cover the lift-off, short enough not to be felt as the list being stuck. */
+private const val CLICK_AFTER_DRAG_MS = 300L
 
 private fun <T> SnapshotStateList<T>.move(from: Int, to: Int) {
     if (from == to) return

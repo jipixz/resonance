@@ -179,6 +179,7 @@ class CrossfadeEngine(
         // cheap insurance against them having stopped a beat apart, and the
         // tail is muted, so a re-buffer here costs nothing audible.
         player.seekTo(primary.currentPosition)
+        player.volume = 0f
         player.playWhenReady = true
     }
 
@@ -215,6 +216,7 @@ class CrossfadeEngine(
 
                     remaining <= fadeMs + APPROACH_MS -> {
                         startSyncedTail()
+                        assertTailSilent()
                         delay(APPROACH_POLL_MS)
                     }
 
@@ -253,9 +255,37 @@ class CrossfadeEngine(
         player.prepare()
         player.playWhenReady = true
         syncedItem = current
+        // Belt and braces: once more after prepare(). See [assertTailSilent].
+        player.volume = 0f
         // DIAG CrossfadeDiag — see crossfade(). Fires once per arming, not
         // per poll, because of the syncedItem guard above.
         Log.d("CrossfadeDiag", "tail armed at ${primary.currentPosition}ms")
+    }
+
+    /**
+     * Keeps the tail inaudible for the whole approach window.
+     *
+     * The tail plays the *same* track as `primary`, from a position that
+     * drifts a little from it — so if it is audible at all, what the listener
+     * hears is the song doubled against itself a beat apart, for the
+     * [APPROACH_MS] before the fade. That is exactly what was reported, and
+     * it is the one failure mode of this design that is worse than no
+     * crossfade at all.
+     *
+     * Setting the volume once in [startSyncedTail] is not enough to rely on.
+     * It is set before `prepare()`, when the player has no audio renderer
+     * yet, and a renderer created afterwards starts at full scale; whether
+     * the stored value reaches it is an ExoPlayer internal this code should
+     * not be betting silence on. Asserting it on every approach poll costs a
+     * field read and removes the bet.
+     */
+    private fun assertTailSilent() {
+        val player = tail ?: return
+        if (player.volume == 0f) return
+        // DIAG CrossfadeDiag — if this ever fires, the single set in
+        // startSyncedTail() was indeed being lost.
+        Log.w("CrossfadeDiag", "tail audible at ${player.volume} during approach — forcing 0")
+        player.volume = 0f
     }
 
     private suspend fun crossfade() {
@@ -440,7 +470,18 @@ class CrossfadeEngine(
         // only way to tell those apart. See crossfade().
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                // DIAG CrossfadeDiag
                 Log.e("CrossfadeDiag", "tail error: ${error.errorCodeName}", error)
+            }
+
+            /**
+             * The earliest point the audio renderer certainly exists, and so
+             * the earliest the volume can certainly be made to stick. Catches
+             * the window between `prepare()` and the next approach poll that
+             * [assertTailSilent] would otherwise leave audible.
+             */
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY && !fading) player.volume = 0f
             }
         })
 
