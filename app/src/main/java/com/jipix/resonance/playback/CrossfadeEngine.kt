@@ -346,10 +346,15 @@ class CrossfadeEngine(
             }
 
             // Only now, with the tail confirmed audible, is it safe to take
-            // primary's audio away. These two writes are adjacent on purpose:
-            // the overlap between them is the handover.
-            secondary.volume = outgoingLevel
-            primary.volume = 0f
+            // primary's audio away — but not yet at what position, and not
+            // in one step. See [alignTail] and [spliceToTail].
+            val residual = alignTail(secondary)
+            // DIAG CrossfadeDiag — how far out of sync the tail had drifted,
+            // and what is left after correcting. The knock at the seam is
+            // audible well below the threshold where it shows up in a
+            // recording, so this is the only way to size it.
+            Log.d("CrossfadeDiag", "tail aligned: residual=${residual}ms")
+            spliceToTail(secondary, outgoingLevel)
 
             // The queue moves on immediately; only the audio lags behind. This
             // seek is a fade completing, not a skip, so the stats listener is
@@ -400,6 +405,66 @@ class CrossfadeEngine(
             fading = false
             pauseRequested = false
         }
+    }
+
+    /**
+     * Puts the tail back on `primary`'s position before handing over, and
+     * reports the error that remains, in milliseconds.
+     *
+     * The synced-tail design was supposed to make this unnecessary: arm the
+     * tail early, seek it once, let it run in real time. It does remove the
+     * *stale position* problem the three previous versions had. What it does
+     * not remove is a constant offset. [startSyncedTail] reads
+     * `primary.currentPosition` and then calls `prepare()`, and the tail does
+     * not begin rendering until some time after that — so it starts life
+     * exactly that far behind and, running at the same rate, never catches
+     * up. Handing over on that offset is the outgoing track jumping backwards
+     * a beat: the "mini repetición" and the knock at the seam.
+     *
+     * Correcting it is free here. The tail is still silent and `primary` is
+     * still audible, so a re-buffer costs nothing anyone can hear — the one
+     * moment in the whole fade where that is true.
+     *
+     * The second seek leads by the error the first one left, because the
+     * seek itself consumes wall-clock time that `primary` keeps playing
+     * through. Measured rather than guessed, so a slow decode corrects by as
+     * much as it costs.
+     */
+    private suspend fun alignTail(secondary: ExoPlayer): Long {
+        secondary.seekTo(primary.currentPosition)
+        secondary.awaitReady()
+        var error = primary.currentPosition - secondary.currentPosition
+        if (kotlin.math.abs(error) > SYNC_TOLERANCE_MS) {
+            secondary.seekTo(primary.currentPosition + error)
+            secondary.awaitReady()
+            error = primary.currentPosition - secondary.currentPosition
+        }
+        return error
+    }
+
+    /**
+     * Hands the outgoing track from `primary` to the tail over
+     * [SPLICE_MS] instead of in one step.
+     *
+     * Even aligned, the two players are not sample-accurate with each other,
+     * and a hard swap between two copies of the same audio is a splice —
+     * which is heard as a click or a knock however small the offset is. A
+     * short cross-ramp turns the splice into a blend, the same thing an
+     * editor does to hide a cut.
+     *
+     * Equal power rather than linear: both sides are the *same material*, so
+     * they sum coherently, and a linear pair would sag through the middle.
+     */
+    private suspend fun spliceToTail(secondary: ExoPlayer, level: Float) {
+        val steps = (SPLICE_MS / SPLICE_STEP_MS).toInt().coerceAtLeast(1)
+        for (step in 1..steps) {
+            val progress = step.toFloat() / steps * (Math.PI.toFloat() / 2f)
+            secondary.volume = level * kotlin.math.sin(progress)
+            primary.volume = level * kotlin.math.cos(progress)
+            delay(SPLICE_STEP_MS)
+        }
+        secondary.volume = level
+        primary.volume = 0f
     }
 
     /**
@@ -516,5 +581,15 @@ class CrossfadeEngine(
          * never scaled by `fadeMs` — a 10 s crossfade still pauses in 300 ms. */
         const val PAUSE_FADE_MS = 300L
         const val PAUSE_STEP_MS = 20L
+
+        /** How far the tail may sit from `primary` before [alignTail] seeks a
+         * second time. Below this the splice ramp hides what is left. */
+        const val SYNC_TOLERANCE_MS = 30L
+
+        /** The cross-ramp that hides the handover splice. Long enough to
+         * blend, short enough that the two copies of the same track are never
+         * both loud for long enough to sound doubled. */
+        const val SPLICE_MS = 120L
+        const val SPLICE_STEP_MS = 10L
     }
 }

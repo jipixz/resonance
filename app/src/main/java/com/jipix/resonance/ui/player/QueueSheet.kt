@@ -412,13 +412,24 @@ fun QueueSheet(
                         modifier = Modifier.animateItem(
                             fadeInSpec = tween(durationMillis = 250),
                             fadeOutSpec = tween(durationMillis = 190),
-                            placementSpec = if (draggingIndex != null) {
-                                null
-                            } else {
+                            placementSpec = when {
+                                // The dragged row tracks the finger 1:1 through
+                                // its own offset; animating its placement on top
+                                // of that fights it.
+                                dragging -> null
+                                // The rows a reorder displaces used to jump,
+                                // because the spec below was switched off for
+                                // all of them, not just the dragged one. They
+                                // slide now — but briskly, since each has to
+                                // settle before the finger reaches the next slot.
+                                draggingIndex != null -> tween(
+                                    durationMillis = 130,
+                                    easing = FastOutSlowInEasing,
+                                )
                                 // Watchable, but no longer languid: the swipe
                                 // itself now crosses the whole row, so the gap
                                 // closing after it has less patience to spend.
-                                spring(
+                                else -> spring(
                                     stiffness = Spring.StiffnessMediumLow,
                                     dampingRatio = Spring.DampingRatioNoBouncy,
                                     visibilityThreshold = IntOffset(1, 1),
@@ -435,14 +446,27 @@ fun QueueSheet(
                         onClick = {
                             // See [dragEndedAt]. A reorder must never be able
                             // to start playback, during or just after.
-                            val settled = android.os.SystemClock.uptimeMillis() -
-                                dragEndedAt > CLICK_AFTER_DRAG_MS
-                            if (draggingIndex == null && settled) {
+                            val since = android.os.SystemClock.uptimeMillis() - dragEndedAt
+                            // DIAG QueueDragDiag: this guard was supposed to
+                            // close the "a drag plays whatever it passes over"
+                            // bug and only closed it for slow drags, so the
+                            // reasoning behind it is wrong somewhere. Logs the
+                            // state the click actually arrives in — whether a
+                            // drag is still live, and how long ago the last one
+                            // ended — rather than another guess at it.
+                            android.util.Log.d(
+                                "QueueDragDiag",
+                                "row click: pos=$position dragging=$draggingIndex " +
+                                    "sinceDragEnd=${since}ms",
+                            )
+                            if (draggingIndex == null && since > CLICK_AFTER_DRAG_MS) {
                                 suppressNextRecenter = true
                                 onPlayItem(position)
                             }
                         },
                         onDragStart = {
+                            // DIAG QueueDragDiag
+                            android.util.Log.d("QueueDragDiag", "drag start: pos=$position")
                             draggingIndex = position
                             dragOffset = 0f
                         },
@@ -633,7 +657,16 @@ private fun QueueRow(
                     detectDragGesturesAfterLongPress(
                         onDragStart = { onDragStart() },
                         onDragEnd = { onDragEnd() },
-                        onDragCancel = { onDragEnd() },
+                        onDragCancel = {
+                            // DIAG QueueDragDiag: a cancel here means the
+                            // gesture was taken away mid-reorder — the
+                            // leading suspect for why a fast drag still ends
+                            // up playing a row. Previously indistinguishable
+                            // from a normal lift, because both called
+                            // onDragEnd().
+                            android.util.Log.w("QueueDragDiag", "drag CANCELLED mid-reorder")
+                            onDragEnd()
+                        },
                         onDrag = { change, amount ->
                             change.consume()
                             onDrag(amount.y)
