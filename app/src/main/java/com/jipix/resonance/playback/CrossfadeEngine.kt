@@ -132,6 +132,19 @@ class CrossfadeEngine(
      * step and bails out into [duckTailOut]. */
     private var pauseRequested = false
 
+    /**
+     * How far ahead of `primary` a tail seek has to aim to land level with
+     * it, learned from the drift its last correction left behind. See
+     * [syncTailDrift]. Survives fades on purpose: it is a property of this
+     * device's decoder, so the first fade after a cold start pays for the
+     * lesson and the rest get it for free.
+     */
+    private var seekLeadMs: Long = 0L
+
+    /** When the tail was last seeked, so a reading is not believed before
+     * the seek has settled into real rendering. */
+    private var tailSeekedAt: Long = 0L
+
     /** The item [tail] is currently muted and playing in real-time sync with
      * `primary` for, so [crossfade] only has to raise its volume. Cleared
      * (and the tail paused) the moment `primary` moves on to something else
@@ -217,6 +230,7 @@ class CrossfadeEngine(
                     remaining <= fadeMs + APPROACH_MS -> {
                         startSyncedTail()
                         assertTailSilent()
+                        syncTailDrift(remaining)
                         delay(APPROACH_POLL_MS)
                     }
 
@@ -250,9 +264,12 @@ class CrossfadeEngine(
         if (syncedItem == current) return
         val player = obtainTail()
         player.setMediaItem(current)
-        player.seekTo(primary.currentPosition)
+        // Start out already compensated by whatever lead was learned, so the
+        // corrections below have far less to walk off.
+        player.seekTo(primary.currentPosition + seekLeadMs)
         player.volume = 0f
         player.prepare()
+        tailSeekedAt = android.os.SystemClock.elapsedRealtime()
         player.playWhenReady = true
         syncedItem = current
         // Belt and braces: once more after prepare(). See [assertTailSilent].
@@ -313,7 +330,7 @@ class CrossfadeEngine(
                 // path rather than skipping the fade outright; this is the
                 // rare case, not the one being optimised for.
                 secondary.setMediaItem(outgoing)
-                secondary.seekTo(primary.currentPosition)
+                secondary.seekTo(primary.currentPosition + seekLeadMs)
                 secondary.volume = 0f
                 secondary.prepare()
                 secondary.playWhenReady = true
@@ -346,14 +363,18 @@ class CrossfadeEngine(
             }
 
             // Only now, with the tail confirmed audible, is it safe to take
-            // primary's audio away — but not yet at what position, and not
-            // in one step. See [alignTail] and [spliceToTail].
-            val residual = alignTail(secondary)
-            // DIAG CrossfadeDiag — how far out of sync the tail had drifted,
-            // and what is left after correcting. The knock at the seam is
-            // audible well below the threshold where it shows up in a
-            // recording, so this is the only way to size it.
-            Log.d("CrossfadeDiag", "tail aligned: residual=${residual}ms")
+            // primary's audio away, and not in one step. See
+            // [syncTailDrift] for where the alignment happened.
+            // DIAG CrossfadeDiag — the drift left over from the approach
+            // window's corrections. Trustworthy here, unlike straight after a
+            // seek: the tail has been rendering for a while, so both players
+            // are reporting what is actually audible. Should be inside
+            // SYNC_TOLERANCE_MS.
+            Log.d(
+                "CrossfadeDiag",
+                "handover drift=${primary.currentPosition - secondary.currentPosition}ms " +
+                    "lead=${seekLeadMs}ms",
+            )
             spliceToTail(secondary, outgoingLevel)
 
             // The queue moves on immediately; only the audio lags behind. This
@@ -408,38 +429,49 @@ class CrossfadeEngine(
     }
 
     /**
-     * Puts the tail back on `primary`'s position before handing over, and
-     * reports the error that remains, in milliseconds.
+     * Brings the tail back onto `primary`'s position, a bit at a time, during
+     * the approach window.
      *
-     * The synced-tail design was supposed to make this unnecessary: arm the
-     * tail early, seek it once, let it run in real time. It does remove the
-     * *stale position* problem the three previous versions had. What it does
-     * not remove is a constant offset. [startSyncedTail] reads
-     * `primary.currentPosition` and then calls `prepare()`, and the tail does
-     * not begin rendering until some time after that — so it starts life
-     * exactly that far behind and, running at the same rate, never catches
-     * up. Handing over on that offset is the outgoing track jumping backwards
-     * a beat: the "mini repetición" and the knock at the seam.
+     * [startSyncedTail] reads `primary.currentPosition` and then calls
+     * `prepare()`; the tail does not begin rendering until some time after
+     * that, so it starts life that far behind and — running at the same rate
+     * — never catches up. Handing over on that offset plays a fraction of the
+     * track a second time, which is the repetition heard at the seam.
      *
-     * Correcting it is free here. The tail is still silent and `primary` is
-     * still audible, so a re-buffer costs nothing anyone can hear — the one
-     * moment in the whole fade where that is true.
+     * Correcting it *at* the handover was tried and does not work. Right
+     * after a seek, `currentPosition` reports where the player is about to
+     * resume, while `primary`'s reports what is actually coming out of the
+     * speaker — so the comparison reads near zero while the audible gap is
+     * still the whole audio-sink latency. Two runs measured 33 ms and -46 ms
+     * that way while the repetition was plainly audible.
      *
-     * The second seek leads by the error the first one left, because the
-     * seek itself consumes wall-clock time that `primary` keeps playing
-     * through. Measured rather than guessed, so a slow decode corrects by as
-     * much as it costs.
+     * So correction happens here instead, where there is time to let a seek
+     * settle before believing the next reading, and where the tail is silent
+     * so a re-buffer costs nothing. [seekLeadMs] is the lead a seek needs to
+     * land level, learned rather than guessed: whatever drift is left after
+     * one correction settles is exactly how much more lead was needed, so
+     * adding it converges. It is kept across fades because it is a property
+     * of the device's decoder, not of the track.
      */
-    private suspend fun alignTail(secondary: ExoPlayer): Long {
-        secondary.seekTo(primary.currentPosition)
-        secondary.awaitReady()
-        var error = primary.currentPosition - secondary.currentPosition
-        if (kotlin.math.abs(error) > SYNC_TOLERANCE_MS) {
-            secondary.seekTo(primary.currentPosition + error)
-            secondary.awaitReady()
-            error = primary.currentPosition - secondary.currentPosition
-        }
-        return error
+    private fun syncTailDrift(remaining: Long) {
+        val player = tail ?: return
+        if (fading || !player.isPlaying) return
+        // Close to the handover, leave it alone: a corrective seek that is
+        // still re-buffering when the fade starts costs more than the drift
+        // it was fixing.
+        if (remaining <= fadeMs + SYNC_QUIET_MS) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - tailSeekedAt < TAIL_SETTLE_MS) return
+
+        val drift = primary.currentPosition - player.currentPosition
+        if (kotlin.math.abs(drift) <= SYNC_TOLERANCE_MS) return
+
+        seekLeadMs = (seekLeadMs + drift).coerceIn(0L, MAX_SEEK_LEAD_MS)
+        player.seekTo(primary.currentPosition + seekLeadMs)
+        tailSeekedAt = now
+        // DIAG CrossfadeDiag — the learning curve itself. Successive lines
+        // for one fade should show drift shrinking toward the tolerance.
+        Log.d("CrossfadeDiag", "tail drift=${drift}ms -> lead=${seekLeadMs}ms")
     }
 
     /**
@@ -582,9 +614,21 @@ class CrossfadeEngine(
         const val PAUSE_FADE_MS = 300L
         const val PAUSE_STEP_MS = 20L
 
-        /** How far the tail may sit from `primary` before [alignTail] seeks a
-         * second time. Below this the splice ramp hides what is left. */
+        /** How far the tail may sit from `primary` before [syncTailDrift]
+         * corrects. Below this the splice ramp hides what is left. */
         const val SYNC_TOLERANCE_MS = 30L
+
+        /** How long a corrective seek is given to settle into real rendering
+         * before its result is measured. Reading sooner compares `primary`'s
+         * audible position against the tail's *intended* one. */
+        const val TAIL_SETTLE_MS = 500L
+
+        /** No corrective seeks this close to the handover. */
+        const val SYNC_QUIET_MS = 1_000L
+
+        /** Ceiling on the learned lead, so a bad reading cannot walk it off
+         * into seeking the tail somewhere unrelated. */
+        const val MAX_SEEK_LEAD_MS = 1_500L
 
         /** The cross-ramp that hides the handover splice. Long enough to
          * blend, short enough that the two copies of the same track are never

@@ -212,16 +212,18 @@ fun SongRow(
             )
         }
 
-        if (trailing != null) {
-            trailing()
-        } else {
-            Text(
-                text = song.durationMs.asClock(),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(end = 8.dp),
-            )
-        }
+        // Always shown, never swapped out for [trailing]. A playlist passing
+        // a remove button used to replace the duration with it, so the one
+        // list where track lengths matter most — the one you are building —
+        // was the only list without them.
+        Text(
+            text = song.durationMs.asClock(),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(end = 8.dp),
+        )
+
+        trailing?.invoke()
     }
 }
 

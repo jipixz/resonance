@@ -646,6 +646,13 @@ private fun QueueRow(
             )
         }
 
+        Text(
+            text = item.durationMs.asClock(),
+            style = MaterialTheme.typography.bodyMedium,
+            color = palette.subdued,
+            modifier = Modifier.padding(start = 8.dp),
+        )
+
         Icon(
             imageVector = ResonanceIcons.DragHandle,
             contentDescription = "Reordenar",
