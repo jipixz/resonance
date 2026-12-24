@@ -457,18 +457,31 @@ class CrossfadeEngine(
      * believing. One clean sample per fade beats six dirty ones, even though
      * it means the correction lands a track late.
      *
-     * Damped by half because the lead's effect on where the tail lands is not
-     * yet established — across those four fades the handover drift sat at
-     * +259, +268 and +272 ms for leads of 185, 125 and 116 ms, which is
-     * suspiciously flat. If the lead really is that weak a lever, this will
-     * show up as the lead climbing fade after fade while the drift stays put,
-     * and that is worth seeing in the log rather than hiding behind a
-     * correction that cannot work. [MAX_SEEK_LEAD_MS] keeps it from running
-     * anywhere dangerous while that plays out.
+     * The correction is applied in full rather than damped, which is the
+     * opposite of what caution suggests and is what the measurements ask for.
+     * Five fades of one clean sample each gave leads of 0, 101, 265, 248, 309
+     * against drifts of +202, +329, -35, +123, +126: a correlation of -0.64
+     * and a slope near -0.66, so a millisecond of lead buys about two thirds
+     * of a millisecond of correction. With a gain below one, a full step
+     * leaves roughly a third of the error and converges without overshoot,
+     * while halving the step leaves two thirds and takes three times as long
+     * to get anywhere. Damping here does not buy safety, it buys delay — and
+     * the delay is measured in whole tracks, since there is one sample per
+     * fade.
+     *
+     * What a global lead cannot fix is the spread in where the target sits.
+     * Implied by those same five fades it ranged from about 200 ms to 435 ms,
+     * which is not drift in the measurement but a real difference between
+     * tracks — different sample rates and codecs put different amounts of
+     * audio in flight. So this converges to something that is right on
+     * average and up to ~100 ms wrong on any given pair. Closing that would
+     * mean correcting inside the fade rather than across fades, which is a
+     * larger change and only worth making if ~100 ms still reads as a
+     * repetition.
      */
     private fun learnSeekLead(drift: Long) {
         if (kotlin.math.abs(drift) <= SYNC_TOLERANCE_MS) return
-        seekLeadMs = (seekLeadMs + drift / 2).coerceIn(0L, MAX_SEEK_LEAD_MS)
+        seekLeadMs = (seekLeadMs + drift).coerceIn(0L, MAX_SEEK_LEAD_MS)
         // DIAG CrossfadeDiag — the learning curve, one line per fade. The
         // lead should settle and the drift should shrink with it; a lead that
         // keeps climbing against a flat drift means the seek is not the lever.
@@ -630,11 +643,12 @@ class CrossfadeEngine(
          * bothers to correct. Below this the splice ramp hides what is left. */
         const val SYNC_TOLERANCE_MS = 30L
 
-        /** Ceiling on the learned lead. Deliberately tighter than it was: the
-         * lead is now adjusted once per fade from a single reading, so if that
-         * reading is wrong there is no fast feedback to catch it, and a tail
-         * seeked a second and a half off is worse than one seeked not at all. */
-        const val MAX_SEEK_LEAD_MS = 600L
+        /** Ceiling on the learned lead. Still far tighter than the 1.5 s it
+         * started at — a tail seeked that far off is worse than one seeked not
+         * at all — but no longer tight enough to bind: the lead has to be able
+         * to reach the target divided by the loop gain, and measured targets
+         * already reach ~435 ms against a gain near two thirds. */
+        const val MAX_SEEK_LEAD_MS = 900L
 
         /** The cross-ramp that hides the handover splice. Long enough to
          * blend, short enough that the two copies of the same track are never
