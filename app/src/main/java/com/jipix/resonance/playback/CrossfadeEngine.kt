@@ -92,6 +92,23 @@ import kotlinx.coroutines.withTimeoutOrNull
  * needs it, the tail has been keeping pace with `primary` on its own for up
  * to [APPROACH_MS] — no seek, no cold start, nothing captured-then-stale.
  * Making it audible is just raising its volume from 0.
+ *
+ * ## Why the tail is seeked exactly once
+ *
+ * Starting the tail playing still leaves it a couple of hundred milliseconds
+ * behind `primary`, because `prepare()` and the first audible sample are not
+ * the same instant. A fourth version tried to close that by measuring the
+ * drift repeatedly through the approach window and re-seeking. It did not
+ * converge, and the log says why: the tail read 40 ms of drift 0.6 s after a
+ * seek and 259 ms of drift 1.4 s after the *same* seek. A position report
+ * becomes truthful when the audio sink has drained and refilled, not when the
+ * decoder reports ready — so every correction was computed from a number still
+ * on its way to the truth, and each one re-seeked before the last had settled.
+ *
+ * So the tail is seeked once, on arming, and then left alone. The handover is
+ * the only place both players are genuinely reporting audible positions, so it
+ * is the only place the drift is measured — and the correction it yields is
+ * carried to the next fade. See [learnSeekLead].
  */
 @OptIn(UnstableApi::class)
 class CrossfadeEngine(
@@ -135,15 +152,11 @@ class CrossfadeEngine(
     /**
      * How far ahead of `primary` a tail seek has to aim to land level with
      * it, learned from the drift its last correction left behind. See
-     * [syncTailDrift]. Survives fades on purpose: it is a property of this
-     * device's decoder, so the first fade after a cold start pays for the
-     * lesson and the rest get it for free.
+     * [learnSeekLead]. Survives fades on purpose — it has to: the only
+     * reading worth trusting arrives at the handover, too late to help the
+     * fade it came from, so every fade is corrected by the one before it.
      */
     private var seekLeadMs: Long = 0L
-
-    /** When the tail was last seeked, so a reading is not believed before
-     * the seek has settled into real rendering. */
-    private var tailSeekedAt: Long = 0L
 
     /** The item [tail] is currently muted and playing in real-time sync with
      * `primary` for, so [crossfade] only has to raise its volume. Cleared
@@ -230,7 +243,6 @@ class CrossfadeEngine(
                     remaining <= fadeMs + APPROACH_MS -> {
                         startSyncedTail()
                         assertTailSilent()
-                        syncTailDrift(remaining)
                         delay(APPROACH_POLL_MS)
                     }
 
@@ -269,7 +281,6 @@ class CrossfadeEngine(
         player.seekTo(primary.currentPosition + seekLeadMs)
         player.volume = 0f
         player.prepare()
-        tailSeekedAt = android.os.SystemClock.elapsedRealtime()
         player.playWhenReady = true
         syncedItem = current
         // Belt and braces: once more after prepare(). See [assertTailSilent].
@@ -363,18 +374,14 @@ class CrossfadeEngine(
             }
 
             // Only now, with the tail confirmed audible, is it safe to take
-            // primary's audio away, and not in one step. See
-            // [syncTailDrift] for where the alignment happened.
-            // DIAG CrossfadeDiag — the drift left over from the approach
-            // window's corrections. Trustworthy here, unlike straight after a
-            // seek: the tail has been rendering for a while, so both players
-            // are reporting what is actually audible. Should be inside
-            // SYNC_TOLERANCE_MS.
-            Log.d(
-                "CrossfadeDiag",
-                "handover drift=${primary.currentPosition - secondary.currentPosition}ms " +
-                    "lead=${seekLeadMs}ms",
-            )
+            // primary's audio away, and not in one step.
+            // DIAG CrossfadeDiag — the one drift reading in the cycle that is
+            // worth believing: the tail was seeked once, APPROACH_MS ago, so
+            // both players are reporting audible positions rather than
+            // intended ones. See [learnSeekLead].
+            val drift = primary.currentPosition - secondary.currentPosition
+            Log.d("CrossfadeDiag", "handover drift=${drift}ms lead=${seekLeadMs}ms")
+            learnSeekLead(drift)
             spliceToTail(secondary, outgoingLevel)
 
             // The queue moves on immediately; only the audio lags behind. This
@@ -429,49 +436,43 @@ class CrossfadeEngine(
     }
 
     /**
-     * Brings the tail back onto `primary`'s position, a bit at a time, during
-     * the approach window.
+     * Updates [seekLeadMs] from the drift the fade that just started is
+     * handing over on — for the *next* fade, not this one.
      *
-     * [startSyncedTail] reads `primary.currentPosition` and then calls
-     * `prepare()`; the tail does not begin rendering until some time after
-     * that, so it starts life that far behind and — running at the same rate
-     * — never catches up. Handing over on that offset plays a fraction of the
-     * track a second time, which is the repetition heard at the seam.
+     * The previous version corrected continuously during the approach window
+     * and did not converge. Logged over four fades it read
+     * `+112, +324, -291, +40` and then handed over on +259 anyway. The
+     * readings were not noise, they were taken too soon: the controller
+     * re-seeked every [APPROACH_POLL_MS] and measured 600 ms later, but the
+     * same tail read 40 ms of drift 0.6 s after a seek and 259 ms of drift
+     * 1.4 s after the same seek. A position report does not become truthful
+     * when the decoder is ready; it becomes truthful when the audio sink has
+     * actually drained and refilled, which takes seconds. So every correction
+     * was computed from a number that was still on its way to the truth, and
+     * each one seeked again before the last had settled.
      *
-     * Correcting it *at* the handover was tried and does not work. Right
-     * after a seek, `currentPosition` reports where the player is about to
-     * resume, while `primary`'s reports what is actually coming out of the
-     * speaker — so the comparison reads near zero while the audible gap is
-     * still the whole audio-sink latency. Two runs measured 33 ms and -46 ms
-     * that way while the repetition was plainly audible.
+     * Hence: seek once, at arming, and never again. [APPROACH_MS] is long
+     * enough that by the handover the single seek is thoroughly settled, which
+     * makes the drift read there the only measurement in the whole cycle worth
+     * believing. One clean sample per fade beats six dirty ones, even though
+     * it means the correction lands a track late.
      *
-     * So correction happens here instead, where there is time to let a seek
-     * settle before believing the next reading, and where the tail is silent
-     * so a re-buffer costs nothing. [seekLeadMs] is the lead a seek needs to
-     * land level, learned rather than guessed: whatever drift is left after
-     * one correction settles is exactly how much more lead was needed, so
-     * adding it converges. It is kept across fades because it is a property
-     * of the device's decoder, not of the track.
+     * Damped by half because the lead's effect on where the tail lands is not
+     * yet established — across those four fades the handover drift sat at
+     * +259, +268 and +272 ms for leads of 185, 125 and 116 ms, which is
+     * suspiciously flat. If the lead really is that weak a lever, this will
+     * show up as the lead climbing fade after fade while the drift stays put,
+     * and that is worth seeing in the log rather than hiding behind a
+     * correction that cannot work. [MAX_SEEK_LEAD_MS] keeps it from running
+     * anywhere dangerous while that plays out.
      */
-    private fun syncTailDrift(remaining: Long) {
-        val player = tail ?: return
-        if (fading || !player.isPlaying) return
-        // Close to the handover, leave it alone: a corrective seek that is
-        // still re-buffering when the fade starts costs more than the drift
-        // it was fixing.
-        if (remaining <= fadeMs + SYNC_QUIET_MS) return
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - tailSeekedAt < TAIL_SETTLE_MS) return
-
-        val drift = primary.currentPosition - player.currentPosition
+    private fun learnSeekLead(drift: Long) {
         if (kotlin.math.abs(drift) <= SYNC_TOLERANCE_MS) return
-
-        seekLeadMs = (seekLeadMs + drift).coerceIn(0L, MAX_SEEK_LEAD_MS)
-        player.seekTo(primary.currentPosition + seekLeadMs)
-        tailSeekedAt = now
-        // DIAG CrossfadeDiag — the learning curve itself. Successive lines
-        // for one fade should show drift shrinking toward the tolerance.
-        Log.d("CrossfadeDiag", "tail drift=${drift}ms -> lead=${seekLeadMs}ms")
+        seekLeadMs = (seekLeadMs + drift / 2).coerceIn(0L, MAX_SEEK_LEAD_MS)
+        // DIAG CrossfadeDiag — the learning curve, one line per fade. The
+        // lead should settle and the drift should shrink with it; a lead that
+        // keeps climbing against a flat drift means the seek is not the lever.
+        Log.d("CrossfadeDiag", "lead -> ${seekLeadMs}ms")
     }
 
     /**
@@ -604,9 +605,20 @@ class CrossfadeEngine(
          * start rendering, which is not always enough — and falling short
          * meant falling into the cold-start path at the exact moment there
          * was no time for it.
+         *
+         * It is now far longer than buffering needs, because its job changed:
+         * the tail is seeked once on arming and the handover reading has to be
+         * taken long enough afterwards to be true. See [learnSeekLead]. The
+         * cost is a second decoder running muted for this long before every
+         * transition — which is real, but crossfade has already given up audio
+         * offload by the time this code runs, so it is the smaller half of a
+         * bill that is being paid anyway.
          */
-        const val APPROACH_MS = 4_000L
-        const val APPROACH_POLL_MS = 120L
+        const val APPROACH_MS = 10_000L
+
+        /** Only [assertTailSilent] runs on this now, so it no longer has to be
+         * fast enough to steer a control loop. */
+        const val APPROACH_POLL_MS = 250L
         const val STEP_MS = 50L
 
         /** Pause has to feel immediate, so this is short on purpose and is
@@ -614,21 +626,15 @@ class CrossfadeEngine(
         const val PAUSE_FADE_MS = 300L
         const val PAUSE_STEP_MS = 20L
 
-        /** How far the tail may sit from `primary` before [syncTailDrift]
-         * corrects. Below this the splice ramp hides what is left. */
+        /** How far the tail may sit from `primary` before [learnSeekLead]
+         * bothers to correct. Below this the splice ramp hides what is left. */
         const val SYNC_TOLERANCE_MS = 30L
 
-        /** How long a corrective seek is given to settle into real rendering
-         * before its result is measured. Reading sooner compares `primary`'s
-         * audible position against the tail's *intended* one. */
-        const val TAIL_SETTLE_MS = 500L
-
-        /** No corrective seeks this close to the handover. */
-        const val SYNC_QUIET_MS = 1_000L
-
-        /** Ceiling on the learned lead, so a bad reading cannot walk it off
-         * into seeking the tail somewhere unrelated. */
-        const val MAX_SEEK_LEAD_MS = 1_500L
+        /** Ceiling on the learned lead. Deliberately tighter than it was: the
+         * lead is now adjusted once per fade from a single reading, so if that
+         * reading is wrong there is no fast feedback to catch it, and a tail
+         * seeked a second and a half off is worse than one seeked not at all. */
+        const val MAX_SEEK_LEAD_MS = 600L
 
         /** The cross-ramp that hides the handover splice. Long enough to
          * blend, short enough that the two copies of the same track are never
