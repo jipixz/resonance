@@ -210,8 +210,6 @@ fun QueueSheet(
             haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
         }
         reorder.onDrop = { from, to ->
-            // DIAG QueueDragDiag
-            android.util.Log.d("QueueDragDiag", "drop: $from -> $to")
             if (shiftedByMove(latestIndex, from, to) != latestIndex) {
                 landing = LandingMove(from, to, latestIndex)
             }
@@ -453,8 +451,6 @@ fun QueueSheet(
                         state = reorder,
                         handleWidth = HandleTouchWidth,
                         onLift = {
-                            // DIAG QueueDragDiag
-                            android.util.Log.d("QueueDragDiag", "lift: pos=${reorder.from}")
                             haptics.performHapticFeedback(
                                 HapticFeedbackType.GestureThresholdActivate,
                             )
@@ -507,9 +503,6 @@ fun QueueSheet(
                         held = lifted && reorder.isDragging,
                         reordering = reorder.isDragging,
                         onClick = {
-                            // DIAG QueueDragDiag: no tap should ever show up here
-                            // right after a drag.
-                            android.util.Log.d("QueueDragDiag", "row click: pos=$position")
                             if (position != playingPosition) suppressNextRecenter = true
                             onPlayItem(position)
                         },
