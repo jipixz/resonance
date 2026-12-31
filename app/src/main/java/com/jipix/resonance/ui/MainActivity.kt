@@ -296,6 +296,12 @@ private fun ResonanceRoot(
     ) {
         activity?.moveTaskToBack(true)
     }
+    // After the one above, so it wins while the drawer is open. The drawer does
+    // not handle back by itself here, and the gesture that should have closed it
+    // sent the whole app to the background instead.
+    BackHandler(enabled = drawerState.isOpen) {
+        scope.launch { drawerState.close() }
+    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -439,6 +445,7 @@ private fun ResonanceRoot(
                         PrimaryScrollableTabRow(
                             selectedTabIndex = pagerState.currentPage,
                             edgePadding = 0.dp,
+                            modifier = Modifier.sideInsetsPadding(),
                         ) {
                             LibraryTab.entries.forEachIndexed { index, entry ->
                                 Tab(
@@ -474,7 +481,8 @@ private fun ResonanceRoot(
                     state = pagerState,
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = scaffoldPadding.calculateTopPadding()),
+                        .padding(top = scaffoldPadding.calculateTopPadding())
+                        .sideInsetsPadding(),
                 ) { page ->
                     val listPadding = PaddingValues(
                         bottom = maxOf(

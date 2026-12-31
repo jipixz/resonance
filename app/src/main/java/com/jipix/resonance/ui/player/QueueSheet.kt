@@ -6,6 +6,7 @@ import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
@@ -13,10 +14,11 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -40,19 +42,21 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxDefaults
+import androidx.compose.material3.SwipeToDismissBoxState
 import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.runtime.toMutableStateList
@@ -64,6 +68,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -71,8 +79,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
@@ -86,8 +96,25 @@ import com.jipix.resonance.ui.library.asClock
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 import com.jipix.resonance.ui.ResonanceIcons
+import com.jipix.resonance.ui.sideInsetsPadding
 
-private val RowHeight = 56.dp
+private val MinRowHeight = 56.dp
+
+/**
+ * One height for every row, which the reorder arithmetic relies on, but grown
+ * with the system font size: at a fixed 56dp a large font cut the artist off.
+ */
+@Composable
+private fun queueRowHeight(): Dp {
+    val typography = MaterialTheme.typography
+    val text = with(LocalDensity.current) {
+        typography.bodyLarge.lineHeight.toDp() + typography.bodyMedium.lineHeight.toDp()
+    }
+    return maxOf(MinRowHeight, text + 6.dp)
+}
+
+/** The part of a row, from its trailing edge, that grabs it for reordering. */
+private val HandleTouchWidth = 48.dp
 
 /**
  * Animates to [index], but only across the final [nearbyRows]. A long-distance
@@ -154,27 +181,46 @@ fun QueueSheet(
 ) {
     val listState = rememberLazyListState()
 
-    // Local copy so a drag can reorder immediately; the controller is told as the
-    // item crosses each neighbour rather than only on release.
+    // Local copy so a drag can reorder immediately; the player is told once, when
+    // the row is dropped.
     val items = remember(queue) { queue.toMutableStateList() }
 
-    var draggingIndex by remember { mutableStateOf<Int?>(null) }
-    var dragOffset by remember { mutableFloatStateOf(0f) }
-    /**
-     * When the last reorder ended, so a lift-off at the end of a drag cannot
-     * read as a tap on whatever row happens to be under the finger.
-     *
-     * Reordering moves rows out from under a stationary pointer, and the
-     * handle's gesture detector can be cancelled mid-drag when its row is
-     * re-slotted by the list. Either way the pointer is left over a
-     * `clickable` row it never pressed, and letting go started playing it.
-     */
-    var dragEndedAt by remember { mutableLongStateOf(0L) }
+    val rowHeight = queueRowHeight()
+    val haptics = LocalHapticFeedback.current
+    val reorderScope = rememberCoroutineScope()
+    val reorder = remember(listState) { QueueReorderState(listState, reorderScope) }
+
+    // A dropped move takes a moment to come back from the player as a new
+    // current index. Until it does, the index still describes the old order, so
+    // it is translated here or the highlight would blink onto a neighbour.
+    var landing by remember { mutableStateOf<LandingMove?>(null) }
+    LaunchedEffect(currentIndex) { landing = null }
+    val playingPosition = when {
+        reorder.isDragging -> reorder.shifted(currentIndex)
+        else -> landing
+            ?.takeIf { it.currentIndex == currentIndex }
+            ?.let { shiftedByMove(currentIndex, it.from, it.to) }
+            ?: currentIndex
+    }
+    val latestIndex by rememberUpdatedState(currentIndex)
+    val moveItem by rememberUpdatedState(onMoveItem)
+    SideEffect {
+        reorder.onSwap = { from, to ->
+            items.move(from, to)
+            haptics.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick)
+        }
+        reorder.onDrop = { from, to ->
+            if (shiftedByMove(latestIndex, from, to) != latestIndex) {
+                landing = LandingMove(from, to, latestIndex)
+            }
+            moveItem(from, to)
+        }
+    }
+
     var menuOpen by remember { mutableStateOf(false) }
     // Bumped by "go to current track"; the effect keys on it so the same request
     // can be made twice in a row.
     var recenter by remember { mutableIntStateOf(0) }
-    val rowHeightPx = with(LocalDensity.current) { RowHeight.toPx() }
 
     // Opening the sheet deep into a long queue used to animate-scroll through
     // every row between the top and the current track — visibly janky with
@@ -190,15 +236,20 @@ fun QueueSheet(
     // before the tap's own onPlayItem call, consumed by the very next effect
     // run so it only ever suppresses that one trigger.
     var suppressNextRecenter by remember { mutableStateOf(false) }
-    LaunchedEffect(currentIndex, queue.size, recenter) {
-        if (currentIndex !in items.indices) return@LaunchedEffect
+    // Keyed on the song, not on its index: reordering or removing rows changes
+    // the index of a song that is still the one playing, and that used to yank
+    // the list back to it in the middle of an edit.
+    val playingKey = items.getOrNull(playingPosition)?.index
+    LaunchedEffect(playingKey, queue.size, recenter) {
+        val target = playingPosition
+        if (target !in items.indices || reorder.isDragging) return@LaunchedEffect
         when {
             !hasCenteredOnOpen -> {
-                listState.scrollToItem(currentIndex)
+                listState.scrollToItem(target)
                 hasCenteredOnOpen = true
             }
             suppressNextRecenter -> suppressNextRecenter = false
-            else -> listState.animateToItemWarping(currentIndex)
+            else -> listState.animateToItemWarping(target)
         }
     }
 
@@ -296,7 +347,8 @@ fun QueueSheet(
                             )
                         )
                     }
-                },
+                }
+                .sideInsetsPadding(),
         ) {
             // The entire header is the drag handle — pill, title and the
             // overflow button alike. Scoping it to the pill alone meant closing
@@ -395,103 +447,75 @@ fun QueueSheet(
                 state = listState,
                 modifier = Modifier
                     .fillMaxSize()
-                    .fillMaxWidth(),
+                    .reorderFromHandle(
+                        state = reorder,
+                        handleWidth = HandleTouchWidth,
+                        onLift = {
+                            haptics.performHapticFeedback(
+                                HapticFeedbackType.GestureThresholdActivate,
+                            )
+                        },
+                        onRelease = {
+                            haptics.performHapticFeedback(HapticFeedbackType.GestureEnd)
+                        },
+                    ),
                 // Just enough clearance to keep the end-of-list fade off the
                 // final row's text — more than this and the row visibly floats
                 // away from the divider/totals footer below it.
                 contentPadding = PaddingValues(bottom = 12.dp),
             ) {
                 itemsIndexed(items, key = { _, item -> item.index }) { position, item ->
-                    val dragging = draggingIndex == position
+                    val lifted = reorder.activeKey == item.index
                     QueueRow(
-                        // Removal used to be a hard cut: the row vanished and
-                        // everything under it jumped up a slot. Placement is
-                        // animated instead — but only while nothing is being
-                        // dragged, since a reorder is already tracking the finger
-                        // 1:1 and a second animation on top of that fights it.
-                        modifier = Modifier.animateItem(
-                            fadeInSpec = tween(durationMillis = 250),
-                            fadeOutSpec = tween(durationMillis = 190),
-                            placementSpec = when {
-                                // The dragged row tracks the finger 1:1 through
-                                // its own offset; animating its placement on top
-                                // of that fights it.
-                                dragging -> null
-                                // The rows a reorder displaces used to jump,
-                                // because the spec below was switched off for
-                                // all of them, not just the dragged one. They
-                                // slide now — but briskly, since each has to
-                                // settle before the finger reaches the next slot.
-                                draggingIndex != null -> tween(
-                                    durationMillis = 130,
-                                    easing = FastOutSlowInEasing,
-                                )
-                                // Watchable, but no longer languid: the swipe
-                                // itself now crosses the whole row, so the gap
-                                // closing after it has less patience to spend.
-                                else -> spring(
-                                    stiffness = Spring.StiffnessMediumLow,
-                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                    visibilityThreshold = IntOffset(1, 1),
-                                )
-                            },
-                        ),
+                        // zIndex goes first, on the list item itself: anywhere
+                        // further in it only orders things inside this one row,
+                        // and the lifted row slid *under* its neighbours.
+                        modifier = Modifier
+                            .zIndex(if (lifted) 1f else 0f)
+                            .graphicsLayer {
+                                translationY = if (lifted) reorder.translation() else 0f
+                            }
+                            .animateItem(
+                                fadeInSpec = tween(durationMillis = 250),
+                                fadeOutSpec = tween(durationMillis = 190),
+                                placementSpec = when {
+                                    // The lifted row follows the finger exactly;
+                                    // animating its slot as well fights it.
+                                    lifted -> null
+                                    // Brisk, since each has to settle before the
+                                    // finger reaches the next slot.
+                                    reorder.isDragging -> tween(
+                                        durationMillis = 180,
+                                        easing = FastOutSlowInEasing,
+                                    )
+                                    else -> spring(
+                                        stiffness = Spring.StiffnessMediumLow,
+                                        dampingRatio = Spring.DampingRatioNoBouncy,
+                                        visibilityThreshold = IntOffset(1, 1),
+                                    )
+                                },
+                            ),
                         item = item,
-                        playing = position == currentIndex,
+                        height = rowHeight,
+                        playing = position == playingPosition,
                         isPlaying = isPlaying,
                         palette = palette,
-                        dragging = dragging,
-                        reordering = draggingIndex != null,
-                        dragOffset = if (dragging) dragOffset else 0f,
+                        held = lifted && reorder.isDragging,
+                        reordering = reorder.isDragging,
                         onClick = {
-                            // See [dragEndedAt]. A reorder must never be able
-                            // to start playback, during or just after.
-                            val since = android.os.SystemClock.uptimeMillis() - dragEndedAt
-                            // DIAG QueueDragDiag: this guard was supposed to
-                            // close the "a drag plays whatever it passes over"
-                            // bug and only closed it for slow drags, so the
-                            // reasoning behind it is wrong somewhere. Logs the
-                            // state the click actually arrives in — whether a
-                            // drag is still live, and how long ago the last one
-                            // ended — rather than another guess at it.
-                            android.util.Log.d(
-                                "QueueDragDiag",
-                                "row click: pos=$position dragging=$draggingIndex " +
-                                    "sinceDragEnd=${since}ms",
-                            )
-                            if (draggingIndex == null && since > CLICK_AFTER_DRAG_MS) {
-                                suppressNextRecenter = true
-                                onPlayItem(position)
-                            }
-                        },
-                        onDragStart = {
-                            // DIAG QueueDragDiag
-                            android.util.Log.d("QueueDragDiag", "drag start: pos=$position")
-                            draggingIndex = position
-                            dragOffset = 0f
-                        },
-                        onDrag = { delta ->
-                            dragOffset += delta
-                            val from = draggingIndex ?: return@QueueRow
-                            val steps = (dragOffset / rowHeightPx).roundToInt()
-                            if (steps != 0) {
-                                val to = (from + steps).coerceIn(0, items.lastIndex)
-                                if (to != from) {
-                                    items.move(from, to)
-                                    onMoveItem(from, to)
-                                    draggingIndex = to
-                                    dragOffset -= (to - from) * rowHeightPx
-                                }
-                            }
-                        },
-                        onDragEnd = {
-                            draggingIndex = null
-                            dragOffset = 0f
-                            dragEndedAt = android.os.SystemClock.uptimeMillis()
+                            if (position != playingPosition) suppressNextRecenter = true
+                            onPlayItem(position)
                         },
                         onRemove = {
-                            items.removeAt(position)
-                            onRemoveItem(position)
+                            // Looked up now rather than captured: two rows swiped
+                            // away together would otherwise remove the second one
+                            // from the place it had before the first was gone.
+                            val at = items.indexOfFirst { it.index == item.index }
+                            if (at >= 0) {
+                                if (at == playingPosition) suppressNextRecenter = true
+                                items.removeAt(at)
+                                onRemoveItem(at)
+                            }
                         },
                     )
                 }
@@ -508,7 +532,7 @@ fun QueueSheet(
 
             QueueTotals(
                 items = items,
-                currentIndex = currentIndex,
+                currentIndex = playingPosition,
                 positionMs = positionMs,
                 palette = palette,
             )
@@ -521,18 +545,15 @@ fun QueueSheet(
 private fun QueueRow(
     modifier: Modifier = Modifier,
     item: QueueItem,
+    height: Dp,
     playing: Boolean,
     isPlaying: Boolean,
     palette: PlayerPalette,
-    dragging: Boolean,
-    /** True while *any* row is being reordered, not just this one — the rows
-     * a drag passes over are the ones that were starting to play. */
+    /** This row is under the finger. */
+    held: Boolean,
+    /** Some row is, this one or another. */
     reordering: Boolean,
-    dragOffset: Float,
     onClick: () -> Unit,
-    onDragStart: () -> Unit,
-    onDrag: (Float) -> Unit,
-    onDragEnd: () -> Unit,
     onRemove: () -> Unit,
 ) {
     // confirmValueChange (tried first) fires as the anchored-draggable state
@@ -543,7 +564,15 @@ private fun QueueRow(
     // and a gentle one could leave it visually dismissed (red, trash icon)
     // without ever actually being removed. Watching the settled value instead
     // only reacts once a drag has genuinely finished animating into place.
-    val dismissState = rememberSwipeToDismissBoxState()
+    //
+    // Not the saveable version. The list hands saved state back by row key, and
+    // keys start again from zero when the queue is shuffled or deduplicated, so
+    // whichever song inherited a removed row's key came back already "swiped
+    // away" and was removed too.
+    val positionalThreshold = SwipeToDismissBoxDefaults.positionalThreshold
+    val dismissState = remember(item) {
+        SwipeToDismissBoxState(SwipeToDismissBoxValue.Settled, positionalThreshold)
+    }
     // settledValue, not currentValue: currentValue flips as soon as an anchor is
     // *committed*, which is roughly halfway across — removing there is what cut
     // the swipe short, the row vanishing while it was still travelling.
@@ -554,8 +583,22 @@ private fun QueueRow(
             onRemove()
         }
     }
+    val lift by animateFloatAsState(
+        targetValue = if (held) 1f else 0f,
+        animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
+        label = "lift",
+    )
+    // Swipe-to-dismiss needs an opaque row underneath it, or the sheet's own
+    // tinted background shows through the gap the background content is meant to
+    // fill. The lifted row needs it too, to cover the rows it passes over.
+    val resting = if (palette.tinted) palette.mid else MaterialTheme.colorScheme.surface
+    val raised = palette.content.copy(alpha = 0.10f).compositeOver(resting)
     SwipeToDismissBox(
-        modifier = modifier,
+        modifier = modifier.graphicsLayer {
+            shadowElevation = 8.dp.toPx() * lift
+            shape = RoundedCornerShape(12.dp * lift)
+            clip = lift > 0f
+        },
         state = dismissState,
         backgroundContent = {
             Box(
@@ -579,16 +622,8 @@ private fun QueueRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(RowHeight)
-            .zIndex(if (dragging) 1f else 0f)
-            .offset { IntOffset(0, dragOffset.roundToInt()) }
-            .background(
-                if (dragging) palette.content.copy(alpha = 0.10f)
-                // Swipe-to-dismiss needs an opaque row underneath it, or the
-                // sheet's own tinted background shows through the gap the
-                // background content is meant to fill during the swipe.
-                else if (palette.tinted) palette.mid else MaterialTheme.colorScheme.surface
-            )
+            .height(height)
+            .background(lerp(resting, raised, lift))
             .clickable(enabled = !reordering, onClick = onClick)
             // Tighter to the edges than the library lists: this is a dense,
             // transient list, not a browsing surface.
@@ -659,27 +694,7 @@ private fun QueueRow(
             tint = palette.subdued,
             modifier = Modifier
                 .padding(start = 4.dp, end = 8.dp)
-                .size(24.dp)
-                .pointerInput(Unit) {
-                    detectDragGesturesAfterLongPress(
-                        onDragStart = { onDragStart() },
-                        onDragEnd = { onDragEnd() },
-                        onDragCancel = {
-                            // DIAG QueueDragDiag: a cancel here means the
-                            // gesture was taken away mid-reorder — the
-                            // leading suspect for why a fast drag still ends
-                            // up playing a row. Previously indistinguishable
-                            // from a normal lift, because both called
-                            // onDragEnd().
-                            android.util.Log.w("QueueDragDiag", "drag CANCELLED mid-reorder")
-                            onDragEnd()
-                        },
-                        onDrag = { change, amount ->
-                            change.consume()
-                            onDrag(amount.y)
-                        },
-                    )
-                },
+                .size(24.dp),
         )
     }
     }
@@ -809,18 +824,19 @@ private fun QueueTotals(
     val playedBefore = items.take(currentIndex.coerceAtLeast(0)).sumOf { it.durationMs }
     val remaining = (total - playedBefore - positionMs).coerceAtLeast(0L)
 
-    Row(
+    // Flows onto a second line when a large font leaves no room for both.
+    FlowRow(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
             .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
             text = "${items.size} pistas",
             style = MaterialTheme.typography.bodyMedium,
             color = palette.subdued,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.padding(end = 12.dp),
         )
         Text(
             text = "Restan ${remaining.asClock()} · Total ${total.asClock()}",
@@ -830,9 +846,8 @@ private fun QueueTotals(
     }
 }
 
-/** How long after a reorder a tap on a queue row is ignored. Long enough to
- * cover the lift-off, short enough not to be felt as the list being stuck. */
-private const val CLICK_AFTER_DRAG_MS = 300L
+/** A dropped move the player has not reported back yet. */
+private data class LandingMove(val from: Int, val to: Int, val currentIndex: Int)
 
 private fun <T> SnapshotStateList<T>.move(from: Int, to: Int) {
     if (from == to) return

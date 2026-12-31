@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.jipix.resonance.playback.PlaybackUiState
 import com.jipix.resonance.ui.ResonanceIcons
+import com.jipix.resonance.ui.sideInsetsPadding
 
 /**
  * The persistent bar above the gesture area. Deliberately shallow — it reads one
@@ -85,7 +86,7 @@ fun MiniPlayer(
         val subdued = content.copy(alpha = 0.7f)
 
         Box(modifier = Modifier.fillMaxWidth().background(background)) {
-            Column(modifier = Modifier.navigationBarsPadding()) {
+            Column(modifier = Modifier.navigationBarsPadding().sideInsetsPadding()) {
                 // Sits on top of the bar, not under it: at the bottom edge it
                 // collided with the system gesture handle.
                 LinearProgressIndicator(
