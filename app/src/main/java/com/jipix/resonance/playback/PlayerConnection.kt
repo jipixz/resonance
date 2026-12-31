@@ -78,6 +78,12 @@ class PlayerConnection(
     private var sleepTimerJob: Job? = null
     private var sleepTimerEndAtMs: Long? = null
 
+    /** True while the sleep timer is letting the current track finish. The
+     * crossfade holds off for it, since a fade would cut that track's ending short
+     * and never report it as having ended. */
+    var isAwaitingTrackEnd = false
+        private set
+
     private val _state = MutableStateFlow(PlaybackUiState())
     val state: StateFlow<PlaybackUiState> = _state.asStateFlow()
 
@@ -340,6 +346,15 @@ class PlayerConnection(
      * skip past it — so "let the song finish" means what it says. */
     private suspend fun awaitTrackEnd() {
         val c = controller ?: return
+        isAwaitingTrackEnd = true
+        try {
+            suspendUntilTrackEnd(c)
+        } finally {
+            isAwaitingTrackEnd = false
+        }
+    }
+
+    private suspend fun suspendUntilTrackEnd(c: MediaController) =
         suspendCancellableCoroutine { continuation ->
             val listener = object : Player.Listener {
                 override fun onMediaItemTransition(
@@ -362,7 +377,6 @@ class PlayerConnection(
             c.addListener(listener)
             continuation.invokeOnCancellation { c.removeListener(listener) }
         }
-    }
 
     /** The queue item after the current one, if the queue has not run out. */
     private fun MediaController.peekNextTitle(): String {

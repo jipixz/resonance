@@ -62,7 +62,7 @@ Esto es el corazón del proyecto, no un detalle de optimización.
 | Mecanismo | Qué hace | Dónde |
 |---|---|---|
 | **Audio offload** | El DSP del chip decodifica y el CPU se duerme entre lotes | `PlaybackService.enableAudioOffload()` |
-| `WAKE_MODE_LOCAL` | ExoPlayer sostiene el wakelock solo mientras renderiza | `PlaybackService.onCreate()` |
+| `WAKE_MODE_LOCAL` | ExoPlayer sostiene el wakelock solo mientras renderiza | `PlaybackService.createPlayer()` |
 | Sondeo de 500 ms | Y solo mientras suena *y* la UI está recolectando | `PlayerConnection.startProgressTicker()` |
 | Parada limpia | El servicio se detiene si no queda nada en cola | `PlaybackService.onTaskRemoved()` |
 
@@ -106,9 +106,9 @@ apagada eso pasa a ser lo único despierto en el teléfono.
 
 ## Decisiones de diseño que vale la pena conocer
 
-**Un solo `ExoPlayer`.** `PlaybackService` es su único dueño. La UI, la notificación,
-Bluetooth y la pantalla de bloqueo llegan a él por un `MediaController`, así que hay
-exactamente una fuente de verdad sobre qué suena.
+**Un solo dueño de la reproducción.** Solo `PlaybackService` toca un `ExoPlayer`. La UI,
+la notificación, Bluetooth y la pantalla de bloqueo llegan a él por un `MediaController`,
+así que hay exactamente una fuente de verdad sobre qué suena.
 
 **El escaneo lee el índice de MediaStore, no los archivos.** Una pasada de cursor en vez
 de miles de aperturas. `MusicRepository.sync()` compara `dateModified`, así que un
@@ -118,10 +118,10 @@ arranque donde nada cambió cuesta una consulta y cero escrituras.
 carpeta excluida desaparecería de su propia pantalla de ajustes y jamás podrías volver a
 activarla.
 
-**El crossfade invierte el diseño obvio.** Media3 ata una sesión a un `Player` de por
-vida, así que en vez de alternar dos reproductores, el de la sesión siempre lleva la pista
-*entrante* y un segundo reproductor desechable desvanece la *saliente*. La costura cae en
-la pista que ya va camino al silencio.
+**El crossfade alterna dos reproductores.** La siguiente pista espera, ya cargada, en un
+segundo reproductor; cuando toca el fundido arranca, y la sesión se pasa a él con
+`MediaSession.setPlayer` mientras el primero termina su propia pista por debajo. Ninguna
+pista cambia de reproductor, así que ningún audio suena dos veces.
 
 ---
 
@@ -191,9 +191,9 @@ core/           AppContainer (DI a mano), SettingsStore (DataStore)
 data/db/        Entidades de Room, DAO, base de datos, migraciones
 data/media/     MediaStoreScanner — lo único que toca MediaStore
 data/           MusicRepository — reconcilia la caché, expone flows
-playback/       PlaybackService (dueño del único ExoPlayer)
+playback/       PlaybackService (dueño de los reproductores y la sesión)
                 PlayerConnection (puente a la UI)
-                CrossfadeEngine (el segundo reproductor, desechable)
+                CrossfadeEngine (alterna dos reproductores)
 ui/theme/       Esquema Material You, override AMOLED, escala tipográfica
 ui/library/     Listas, rejilla de álbumes, detalle, búsqueda, carpetas
 ui/player/      MiniPlayer, PlayerScreen, QueueSheet, extracción de color

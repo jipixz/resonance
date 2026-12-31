@@ -62,7 +62,7 @@ This is the heart of the project, not an optimization detail.
 | Mechanism | What it does | Where |
 |---|---|---|
 | **Audio offload** | The chip's DSP decodes, the CPU sleeps between batches | `PlaybackService.enableAudioOffload()` |
-| `WAKE_MODE_LOCAL` | ExoPlayer holds the wake lock only while rendering | `PlaybackService.onCreate()` |
+| `WAKE_MODE_LOCAL` | ExoPlayer holds the wake lock only while rendering | `PlaybackService.createPlayer()` |
 | 500 ms poll | And only while playing *and* the UI is collecting | `PlayerConnection.startProgressTicker()` |
 | Clean stop | The service stops when nothing is left queued | `PlaybackService.onTaskRemoved()` |
 
@@ -106,9 +106,9 @@ that becomes the only thing awake on the phone.
 
 ## Design decisions worth knowing
 
-**A single `ExoPlayer`.** `PlaybackService` is its only owner. The UI, the notification,
-Bluetooth, and the lock screen all reach it through a `MediaController`, so there is
-exactly one source of truth for what's playing.
+**A single owner for playback.** Only `PlaybackService` touches an `ExoPlayer`. The UI,
+the notification, Bluetooth, and the lock screen all reach it through a
+`MediaController`, so there is exactly one source of truth for what's playing.
 
 **Scanning reads MediaStore's index, not the files.** One cursor pass instead of
 thousands of file opens. `MusicRepository.sync()` diffs on `dateModified`, so a launch
@@ -118,10 +118,10 @@ where nothing changed costs one query and zero writes.
 an excluded folder disappear from its own settings screen and you'd never be able to
 turn it back on.
 
-**Crossfade inverts the obvious design.** Media3 ties a session to one `Player` for its
-whole life, so instead of alternating between two players, the session's own player
-always carries the *incoming* track and a second, throwaway player fades out the
-*outgoing* one. The seam lands on the track that's already headed to silence.
+**Crossfade alternates two players.** The next track waits, buffered, on a second
+player; when the fade is due it starts, and the session moves over to it with
+`MediaSession.setPlayer` while the first player finishes its own track underneath. No
+track ever changes player, so no audio is ever played twice.
 
 ---
 
@@ -191,9 +191,9 @@ core/           AppContainer (hand-rolled DI), SettingsStore (DataStore)
 data/db/        Room entities, DAO, database, migrations
 data/media/     MediaStoreScanner — the only thing that touches MediaStore
 data/           MusicRepository — reconciles the cache, exposes flows
-playback/       PlaybackService (owns the only ExoPlayer)
+playback/       PlaybackService (owns the players and the session)
                 PlayerConnection (bridge to the UI)
-                CrossfadeEngine (the second, throwaway player)
+                CrossfadeEngine (alternates two players)
 ui/theme/       Material You scheme, AMOLED override, type scale
 ui/library/     Lists, album grid, detail screens, search, folders
 ui/player/      MiniPlayer, PlayerScreen, QueueSheet, color extraction
