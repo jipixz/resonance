@@ -182,9 +182,9 @@ class CrossfadeEngine(
         override fun onPlaybackStateChanged(playbackState: Int) = wake()
 
         override fun onPlayerError(error: PlaybackException) {
-            // DIAG CrossfadeDiag — the active player will hit the same file when
-            // it gets there and report it through the session.
-            Log.w("CrossfadeDiag", "standby failed: ${error.errorCodeName}")
+            // Nothing else to do here: the active player will hit the same file
+            // when it gets there and report it through the session.
+            Log.w("CrossfadeEngine", "standby failed: ${error.errorCodeName}")
             wake()
         }
     }
@@ -288,7 +288,6 @@ class CrossfadeEngine(
 
     /** Parks the standby at the start of queue item [index], buffered and paused. */
     private fun arm(index: Int) {
-        val startedAt = SystemClock.elapsedRealtime()
         val player = standby ?: createPlayer().also {
             it.addListener(standbyListener)
             standby = it
@@ -307,11 +306,6 @@ class CrossfadeEngine(
         player.volume = 0f
         player.prepare()
         armed = Arming(index, queueVersion)
-        Log.d(
-            "CrossfadeDiag",
-            "armed: index=$index items=${player.mediaItemCount} " +
-                "took=${SystemClock.elapsedRealtime() - startedAt}ms",
-        )
     }
 
     private suspend fun crossfade(incoming: ExoPlayer, lengthMs: Long) {
@@ -334,11 +328,6 @@ class CrossfadeEngine(
                 progress = (elapsed.toFloat() / lengthMs).coerceAtMost(1f)
             }
 
-            Log.d(
-                "CrossfadeDiag",
-                "fade end: progress=$progress of ${lengthMs}ms interrupted=$interrupted " +
-                    "in=${incoming.currentPosition}ms out=${outgoing.currentPosition}ms",
-            )
             if (interrupted) {
                 // After a skip the new track is already sounding and belongs at
                 // full level now. After a pause, raising it would be heard in
@@ -375,11 +364,6 @@ class CrossfadeEngine(
         standby = outgoing
         armed = null
         onHandover(outgoing, incoming)
-        Log.d(
-            "CrossfadeDiag",
-            "handover: index=${incoming.currentMediaItemIndex} playing=${incoming.isPlaying} " +
-                "outRemaining=${outgoing.duration - outgoing.currentPosition}ms",
-        )
     }
 
     private suspend fun duckOut(player: ExoPlayer) {
