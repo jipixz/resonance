@@ -30,7 +30,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -40,7 +39,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilledIconButton
@@ -65,9 +66,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -88,8 +93,10 @@ import com.jipix.resonance.playback.PlaybackUiState
 import com.jipix.resonance.playback.QueueItem
 import com.jipix.resonance.ui.library.asClock
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import com.jipix.resonance.ui.ResonanceIcons
+import com.jipix.resonance.ui.sideInsetsPadding
 
 /** The artwork and metadata as one unit, so a track change animates them together. */
 private data class TrackVisual(
@@ -227,7 +234,8 @@ fun PlayerScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .systemBarsPadding(),
+                .systemBarsPadding()
+                .sideInsetsPadding(),
         ) {
             PlayingFromHeader(
                 album = state.album,
@@ -331,9 +339,13 @@ private fun PortraitBody(
     // a fixed share that could push those siblings off-screen at large font/
     // display scales. CoverCarousel's own min(widthDerived, heightAvailable)
     // then caps the square by *either* dimension, whichever is tighter.
-    Column(modifier = modifier) {
+    BoxWithConstraints(modifier = modifier) {
+    // On a short screen the breathing room is worth more to the cover, which
+    // the fixed gaps had squeezed down to a thumbnail.
+    val short = maxHeight < 600.dp
+    Column(modifier = Modifier.fillMaxSize()) {
         // A fixed floor of breathing room under the header.
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(if (short) 4.dp else 24.dp))
 
         // Deliberately not inside the 24dp-padded column below: the current
         // cover fills exactly the same width it always did (the pager's own
@@ -348,17 +360,16 @@ private fun PortraitBody(
                 queueItemAt = queueItemAt,
                 onSeekQueueIndex = onSeekQueueIndex,
                 edgePeek = 24.dp,
-                sizeFromWidth = true,
                 modifier = Modifier.fillMaxSize(),
             )
         }
 
         Column(modifier = Modifier.padding(horizontal = 24.dp)) {
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(if (short) 12.dp else 20.dp))
 
             TrackBlock(state = state, palette = palette)
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(if (short) 4.dp else 16.dp))
 
             Scrubber(state = state, onSeek = onSeek, palette = palette)
             Spacer(Modifier.height(4.dp))
@@ -376,17 +387,19 @@ private fun PortraitBody(
                 infoLine = infoLine,
                 onCycle = onCycleInfoLine,
                 color = palette.subdued,
+                topGap = if (short) 4.dp else 28.dp,
             )
         }
 
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(if (short) 0.dp else 20.dp))
         PlayingOnRow(output = output, palette = palette, onClick = onOpenOutputPicker)
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(if (short) 0.dp else 12.dp))
+    }
     }
 }
 
 /**
- * Landscape puts the controls on the left and the record on the right. A portrait
+ * Landscape puts the record on the left and the controls on the right. A portrait
  * layout rotated is just a giant cover with everything crushed underneath it.
  */
 @Composable
@@ -407,11 +420,16 @@ private fun LandscapeBody(
     onOpenOutputPicker: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+    val short = maxHeight < 300.dp
+    // Too low for everything: the format line is the one that is only
+    // information, while the output row below it is a way into something.
+    val showInfoLine = maxHeight >= 210.dp
     Row(
         // Landscape lost the screen's blanket 24dp inset when the cover
         // carousel needed to bleed past it in portrait — this is what
         // restores it here, where there is no edge to bleed into anyway.
-        modifier = modifier.fillMaxWidth().padding(horizontal = 24.dp),
+        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(
@@ -425,12 +443,13 @@ private fun LandscapeBody(
                 queueItemAt = queueItemAt,
                 onSeekQueueIndex = onSeekQueueIndex,
                 edgePeek = 12.dp,
-                sizeFromWidth = false,
-                // Sized off the available height, not the width, or the
-                // square would overflow the short axis.
-                modifier = Modifier.fillMaxHeight(0.62f),
+                // The carousel ends in the middle of the screen here, not at its
+                // edge, so the neighbouring covers fade out instead of being cut.
+                fadeEdges = true,
+                // Whatever height the title leaves, rather than a fixed share.
+                modifier = Modifier.weight(1f, fill = false),
             )
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(if (short) 8.dp else 16.dp))
             TrackBlock(state = state, palette = palette, centred = true)
         }
 
@@ -451,15 +470,19 @@ private fun LandscapeBody(
                 onToggleShuffle = onToggleShuffle,
                 onCycleRepeat = onCycleRepeat,
             )
-            InfoLineText(
-                state = state,
-                infoLine = infoLine,
-                onCycle = onCycleInfoLine,
-                color = palette.subdued,
-            )
-            Spacer(Modifier.height(12.dp))
+            if (showInfoLine) {
+                InfoLineText(
+                    state = state,
+                    infoLine = infoLine,
+                    onCycle = onCycleInfoLine,
+                    color = palette.subdued,
+                    topGap = if (short) 4.dp else 28.dp,
+                )
+            }
+            Spacer(Modifier.height(if (short) 0.dp else 12.dp))
             PlayingOnRow(output = output, palette = palette, onClick = onOpenOutputPicker)
         }
+    }
     }
 }
 
@@ -538,91 +561,96 @@ private fun CoverCarousel(
     queueItemAt: (Int) -> QueueItem?,
     onSeekQueueIndex: (Int) -> Unit,
     edgePeek: Dp,
-    // Portrait gives this a fixed *width* (the screen, edge to edge) and lets
-    // the square's height follow; landscape gives it a fixed *height* (a
-    // fraction of the available height) and lets the square's width follow.
-    // contentPadding only ever eats into the horizontal axis, so whichever
-    // dimension the caller *didn't* fix has to be derived by hand below, or
-    // the peek carves into one axis without the other matching — a stretched
-    // cover, not a square one.
-    sizeFromWidth: Boolean,
+    fadeEdges: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     if (state.queueCount <= 0) {
-        // No pager here to derive the square from the caller's fixed
-        // dimension (see the sizeFromWidth doc above), so this establishes it
-        // directly instead.
         CoverBox(uri = state.artworkUri, palette = palette, modifier = modifier.aspectRatio(1f))
         return
     }
 
     val pagerState = rememberPagerState(initialPage = state.queueIndex) { state.queueCount }
 
+    // Only a finger on the cover may change the track.
+    //
+    // This used to be inferred: any page the pager settled on that was not the
+    // current one was taken for a swipe. But a second "next" arriving while the
+    // cover was still sliding cancels that slide, which leaves the pager resting
+    // on the *previous* page for an instant, and the player was promptly sent
+    // back to it. Two quick taps on next advanced one track, or none.
+    //
+    // Holds the page a swipe started from, or null when no swipe is under way.
+    var swipedFrom by remember { mutableStateOf<Int?>(null) }
+    var fingerDown by remember { mutableStateOf(false) }
+
     LaunchedEffect(state.queueIndex, state.queueCount) {
         val target = state.queueIndex.coerceIn(0, state.queueCount - 1)
-        if (!pagerState.isScrollInProgress && pagerState.currentPage != target) {
-            // The pager's own default spring covers one page almost instantly —
-            // fine for a manual fling, but a button tap has no finger motion to
-            // read the speed off of, so the snap-cut read as jarring. A fixed
-            // tween gives every button-triggered page change the same, slower,
-            // deliberate motion regardless of distance.
-            pagerState.animateScrollToPage(
-                page = target,
-                animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
-            )
+        if (swipedFrom == null && pagerState.currentPage != target) {
+            pagerState.followTo(target)
         }
     }
-    // Both of these are read through rememberUpdatedState rather than captured
-    // directly, and that is not defensive style — it is the fix for a real bug.
-    //
-    // This effect is keyed on `pagerState`, which never changes, so it launches
-    // exactly once and its lambda closes over whatever `state` was at that
-    // moment. Reading `state.queueIndex` inside meant comparing the settled page
-    // against the index the queue had when the player was *opened*, frozen
-    // forever after. Swiping onto that one index compared equal, the seek never
-    // fired, and the track silently refused to change — while every other index
-    // worked, which is exactly why it looked like one cursed album rather than a
-    // logic error.
+    // Read through rememberUpdatedState because the effects below are launched
+    // once and would otherwise keep comparing against the index the queue had
+    // when the player was opened, frozen forever after.
     val currentIndex by rememberUpdatedState(state.queueIndex)
     val seekToIndex by rememberUpdatedState(onSeekQueueIndex)
     LaunchedEffect(pagerState) {
-        snapshotFlow { pagerState.settledPage }.collect { settled ->
-            if (settled != currentIndex) seekToIndex(settled)
+        pagerState.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> {
+                    fingerDown = true
+                    if (swipedFrom == null) swipedFrom = pagerState.currentPage
+                }
+                is DragInteraction.Stop, is DragInteraction.Cancel -> fingerDown = false
+            }
+        }
+    }
+    LaunchedEffect(pagerState) {
+        snapshotFlow {
+            // Between the finger lifting and the snap taking over, the pager can
+            // read as idle while still between two pages. That is not settled.
+            val settled = pagerState.currentPage.takeIf {
+                !fingerDown && !pagerState.isScrollInProgress &&
+                    abs(pagerState.currentPageOffsetFraction) < 0.01f
+            }
+            swipedFrom to settled
+        }.collect { (origin, settled) ->
+            if (origin == null || settled == null) return@collect
+            swipedFrom = null
+            if (settled != origin) {
+                if (settled != currentIndex) seekToIndex(settled)
+            } else if (settled != currentIndex) {
+                // Let go without changing page, but the track moved on by itself
+                // meanwhile: follow it instead of dragging it back.
+                pagerState.followTo(currentIndex)
+            }
         }
     }
 
     BoxWithConstraints(modifier = modifier, contentAlignment = Alignment.Center) {
-        // Capped by whichever of the two is tighter: in portrait this is
-        // normally width-bound (the screen is taller than it is wide, so
-        // maxHeight has headroom to spare) and nothing here changes from
-        // before. When a caller's weight(1f) box has been squeezed by large
-        // font/display scale, maxHeight becomes the tighter bound instead,
-        // and the square shrinks to it rather than overflowing.
-        //
-        // pagerWidth is always pageSize + the peek on both sides — the same
-        // formula the landscape (sizeFromWidth = false) branch already used.
-        // In the ordinary uncapped case that reduces to exactly maxWidth, so
-        // nothing changes there; it only narrows once pageSize is actually
-        // capped, and the caller's own Alignment.Center is what re-centres a
-        // narrower pager instead of leaving it pinned to the left edge —
-        // which is what a fixed pagerWidth = maxWidth alongside a shrunk
-        // page did the first time this was tried.
-        val pageSize = if (sizeFromWidth) minOf(maxWidth - edgePeek * 2, maxHeight) else maxHeight
-        val pagerWidth = pageSize + edgePeek * 2
-        val pagerHeight = pageSize
+        // Capped by whichever dimension is tighter: normally the width in
+        // portrait and the height in landscape, but a large font or a short or
+        // square screen can flip that.
+        val pageSize = minOf(maxWidth - edgePeek * 2, maxHeight)
+        // Always the full width, with the leftover as content padding, so the
+        // neighbouring covers run on to the edge. Narrowing the pager to the
+        // cover instead cut them off with a hard line in mid-screen.
+        val sidePadding = (maxWidth - pageSize) / 2
         android.util.Log.d(
             "CoverSizeDiag",
-            "sizeFromWidth=$sizeFromWidth maxWidth=$maxWidth maxHeight=$maxHeight " +
-                "widthDerived=${maxWidth - edgePeek * 2} pageSize=$pageSize pagerWidth=$pagerWidth",
+            "maxWidth=$maxWidth maxHeight=$maxHeight pageSize=$pageSize",
         )
 
         HorizontalPager(
             state = pagerState,
-            modifier = Modifier.width(pagerWidth).height(pagerHeight),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(pageSize)
+                .then(if (fadeEdges) Modifier.fadedSides(sidePadding) else Modifier),
             // Each page's own width is the pager's width minus this padding
             // — PageSize.Fill (the default) derives it that way, so it's
-            // always exactly pageSize now that pagerWidth is defined off it.
-            contentPadding = PaddingValues(horizontal = edgePeek),
+            // always exactly pageSize.
+            contentPadding = PaddingValues(horizontal = sidePadding),
             pageSpacing = 8.dp,
         ) { page ->
             // Deliberately never reads state.artworkUri here, even for the page
@@ -632,11 +660,39 @@ private fun CoverCarousel(
             // track's art on the page that had already become current.
             // queueItemAt is plain queue data with no such lag, so every page —
             // neighbours and current alike — reads from the same single source.
-            val uri = remember(page, state.queueCount) { queueItemAt(page)?.artworkUri }
+            val uri = remember(page, state.queueVersion) { queueItemAt(page)?.artworkUri }
             CoverBox(uri = uri, palette = palette, modifier = Modifier.fillMaxSize())
         }
     }
 }
+
+/** Fades the content out towards both sides, over the outer [width]. */
+private fun Modifier.fadedSides(width: Dp): Modifier = this
+    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+    .drawWithContent {
+        drawContent()
+        val stop = (width.toPx() / size.width).coerceIn(0f, 0.5f)
+        drawRect(
+            brush = Brush.horizontalGradient(
+                0f to Color.Transparent,
+                stop to Color.Black,
+                1f - stop to Color.Black,
+                1f to Color.Transparent,
+            ),
+            blendMode = BlendMode.DstIn,
+        )
+    }
+
+/**
+ * The pager's own default spring covers one page almost instantly: fine for a
+ * fling, but a button tap has no finger motion to read the speed off, so the
+ * snap-cut read as jarring. A fixed tween gives every button-triggered change
+ * the same deliberate motion regardless of distance.
+ */
+private suspend fun PagerState.followTo(page: Int) = animateScrollToPage(
+    page = page,
+    animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
+)
 
 /** No `aspectRatio` here — the caller's [modifier] already establishes the
  * square (see [CoverCarousel]'s own callers), and applying it a second time
@@ -830,6 +886,7 @@ private fun InfoLineText(
     infoLine: InfoLine,
     onCycle: () -> Unit,
     color: Color,
+    topGap: Dp,
 ) {
     val text = when (infoLine) {
         InfoLine.Format -> state.format
@@ -845,7 +902,7 @@ private fun InfoLineText(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 28.dp)
+            .padding(top = topGap)
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onCycle)
             .heightIn(min = 34.dp)

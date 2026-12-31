@@ -49,6 +49,9 @@ data class PlaybackUiState(
     val queueIndex: Int = 0,
     /** Needed to size the cover carousel's pager — see [PlayerConnection.queueItemAt]. */
     val queueCount: Int = 0,
+    /** Changes whenever the queue's contents or order do. The count alone misses
+     * a reorder, which left the carousel showing the covers of the old order. */
+    val queueVersion: Int = 0,
     /** False at the first/last track with repeat off — greys out the transport
      * buttons so reaching the end of the queue reads without opening it. */
     val hasNext: Boolean = false,
@@ -75,6 +78,7 @@ class PlayerConnection(
 
     private var controller: MediaController? = null
     private var progressJob: Job? = null
+    private var queueVersion = 0
     private var sleepTimerJob: Job? = null
     private var sleepTimerEndAtMs: Long? = null
 
@@ -149,7 +153,10 @@ class PlayerConnection(
     // ---- state plumbing ----
 
     private inner class ControllerListener : Player.Listener {
-        override fun onEvents(player: Player, events: Player.Events) = pushState()
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (events.contains(Player.EVENT_TIMELINE_CHANGED)) queueVersion++
+            pushState()
+        }
     }
 
     private fun pushState() {
@@ -175,6 +182,7 @@ class PlayerConnection(
             hasQueue = c.mediaItemCount > 0,
             queueIndex = c.currentMediaItemIndex,
             queueCount = c.mediaItemCount,
+            queueVersion = queueVersion,
             hasNext = c.hasNextMediaItem(),
             hasPrevious = c.hasPreviousMediaItem(),
             shuffleEnabled = c.shuffleModeEnabled,

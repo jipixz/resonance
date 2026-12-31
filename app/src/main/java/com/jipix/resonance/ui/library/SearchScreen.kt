@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.jipix.resonance.data.db.SongEntity
 import com.jipix.resonance.ui.ResonanceIcons
+import com.jipix.resonance.ui.sideInsetsPadding
 
 /**
  * Search over the cached library. The query is debounced in the view model, so
@@ -57,7 +58,7 @@ fun SearchScreen(
         modifier = modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.surface,
     ) {
-        Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+        Column(modifier = Modifier.fillMaxSize().statusBarsPadding().sideInsetsPadding()) {
             OutlinedTextField(
                 value = query,
                 onValueChange = onQueryChange,
